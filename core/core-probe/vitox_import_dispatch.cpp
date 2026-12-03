@@ -183,7 +183,9 @@
     /* 0.1.0.6 Game Vault (owner 2026-11-14: Gundam SEED Battle Destiny PCSG00040 runs at 30 fps on a black screen; Vita3K lists it Playable): its unselected imports whose TUs are built, all upstream-REAL - GXM default uniform buffers (shader constants: without them nothing is drawn), texture format, back depth bias, sampler-cube query; kernel simple events (its AsyncRenderQueue thread waits on them); NGS Atrac9 voice definition. Its 5 SceSas imports stay unselected: SceSas is UNIMPLEMENTED upstream (return 0), the same as unselected */ \
     X(sceGxmSetVertexDefaultUniformBuffer) X(sceGxmSetFragmentDefaultUniformBuffer) X(sceGxmTextureSetFormat) X(sceGxmSetBackDepthBias) X(sceGxmProgramParameterIsSamplerCube) X(sceKernelCreateSimpleEvent) X(sceKernelWaitEvent) X(sceKernelSetEvent) X(sceNgsVoiceDefGetSimpleAtrac9Voice) \
     /* 0.1.0.8 Game Vault (Gundam SEED Battle Destiny crashed at its first text screen: sceNgsVoiceGetOutputPatch unselected left its patch handle as garbage, sceNgsPatchGetInfo then read it): the rest of its unselected imports whose TUs are built, upstream-REAL, no network - NGS voice definitions and output patch, simple event delete, controller sampling mode, app param, RTC tick maths, trophy game/group info, message dialog progress bar, NP service-state callback removal. Still excluded: sceNetCheckDialog* (M9A.5 deny list), sceNetCtlGetIfStat, sceNpTss* */ \
-    X(sceNgsVoiceGetOutputPatch) X(sceNgsVoiceDefGetSimpleVoice) X(sceNgsVoiceDefGetEnvelopeBuss) X(sceNgsVoiceDefGetPauserBuss) X(sceNgsVoiceDefGetSasEmuVoice) X(sceKernelDeleteSimpleEvent) X(sceCtrlGetSamplingMode) X(sceAppUtilAppParamGetInt) X(sceRtcTickAddDays) X(sceRtcTickAddHours) X(sceRtcTickAddMinutes) X(sceRtcTickAddMonths) X(sceRtcTickAddYears) X(sceNpTrophyGetGameInfo) X(sceNpTrophyGetGroupInfo) X(sceMsgDialogProgressBarSetValue) X(sceNpUnregisterServiceStateCallback)
+    X(sceNgsVoiceGetOutputPatch) X(sceNgsVoiceDefGetSimpleVoice) X(sceNgsVoiceDefGetEnvelopeBuss) X(sceNgsVoiceDefGetPauserBuss) X(sceNgsVoiceDefGetSasEmuVoice) X(sceKernelDeleteSimpleEvent) X(sceCtrlGetSamplingMode) X(sceAppUtilAppParamGetInt) X(sceRtcTickAddDays) X(sceRtcTickAddHours) X(sceRtcTickAddMinutes) X(sceRtcTickAddMonths) X(sceRtcTickAddYears) X(sceNpTrophyGetGameInfo) X(sceNpTrophyGetGroupInfo) X(sceMsgDialogProgressBarSetValue) X(sceNpUnregisterServiceStateCallback) \
+    /* 0.1.0.10 Game Vault (12-03: Chronovolt and Age of Zombies were stopped by the M9A.5 trap on sceNetCheckDialogInit, the "is this Vita online?" check of their NP toolkit; 21 of 46 Vita starts on players' consoles closed right away): the net-check dialog family, upstream-REAL with Vita3K patched (patches/vita3k-netcheck-offline.patch) so the ad hoc mode never wakes the adhoc thread: it finishes at once as cancelled; any other mode finishes OK as upstream. No network I/O. */ \
+    X(sceNetCheckDialogInit) X(sceNetCheckDialogGetStatus) X(sceNetCheckDialogGetResult) X(sceNetCheckDialogTerm) X(sceNetCheckDialogAbort)
 
 #define X(name) extern const ImportFn import_##name;
 VITOX_SELECTED_IMPORTS(X)
@@ -218,8 +220,10 @@ VITOX_SELECTED_IMPORTS(X)
 // M9A.5 deny list: exports that must NEVER be selected. sceNetCheckDialogInit(SCE_NETCHECK_DIALOG_MODE_ADHOC_CONN) sets
 // emuenv.netctl.adhocCondVarReady, which releases SceNetCtl's adhoc host thread into sockets + UDP broadcast through direct
 // CALL_EXPORTs that bypass this dispatcher (no network I/O is authorized). The current app-staging title imports it; it stays fail-closed.
-constexpr uint32_t k_vitox_denied[] = { 0xA38A4A0D };
-static_assert(nid_of("sceNetCheckDialogInit") == 0xA38A4A0D, "deny-list NID differs from Vita3K nids.inc");
+// 0.1.0.10 Game Vault: emptied. sceNetCheckDialogInit is selected now, with the adhoc wake-up patched out of Vita3K (see
+// the selected list). 0 is no NID, so nothing is denied.
+constexpr uint32_t k_vitox_denied[] = { 0 };
+static_assert(nid_of("sceNetCheckDialogInit") == 0xA38A4A0D, "net-check NID differs from Vita3K nids.inc");
 constexpr bool vitox_denied(uint32_t nid) {
     for (const uint32_t d : k_vitox_denied)
         if (d == nid)
