@@ -20,6 +20,8 @@ const wchar_t *const k_names[] = { L"lifecycle_log.txt", L"mem_log.txt", L"probe
 LARGE_INTEGER g_qpc0{}, g_qpf{};
 HANDLE g_crash = INVALID_HANDLE_VALUE;
 HANDLE g_milestones = INVALID_HANDLE_VALUE;
+FILE *g_session = nullptr;          // Game Vault: this session's lines, for problem reports (log_open_session)
+size_t g_session_bytes = 0;
 
 void flush_to_disk(FILE *f) {
     if (!f)
@@ -49,6 +51,10 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
         if (n > 0) {
             DWORD written = 0;
             WriteFile(g_crash, buf, static_cast<DWORD>(n), &written, nullptr);
+            if (g_session) {   // Game Vault: the crash line in the report's copy too (frames stay in crash_log.txt)
+                fwrite(buf, 1, static_cast<size_t>(n), g_session);
+                fflush(g_session);
+            }
         }
         // 0.0.16.1 (M7B): module + RVA of the faulting address and of up to 16 unwound frames (RtlVirtualUnwind from the
         // exception context), so a fault inside a DLL (dzn, D3D12) can be symbolized offline. No allocation.
@@ -191,6 +197,12 @@ void log_line(Log which, const char *fmt, ...) {
         fwrite(line, 1, static_cast<size_t>(n), f);
         fflush(f);
     }
+    if (g_session && g_session_bytes < (32u << 20)) {   // (a log that spams stops at 32 MB)
+        static const char *const tag[] = { "life", "mem", "probe", "fs", "jit", "veh", "unwind", "fastmem", "core" };
+        const int w = static_cast<int>(which);
+        g_session_bytes += fprintf(g_session, "%-7s %.*s", w >= 0 && w < 9 ? tag[w] : "?", n, line);
+        fflush(g_session);
+    }
     OutputDebugStringA(line);
 }
 
@@ -220,6 +232,12 @@ void log_checkpoint(const char *text) {
     for (FILE *f : g_files)
         flush_to_disk(f);
     flush_to_disk(stderr);
+}
+
+void log_open_session(const std::wstring &file) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_session)
+        g_session = _wfsopen(file.c_str(), L"wb", _SH_DENYWR);
 }
 
 void crash_install(const std::wstring &dir) {

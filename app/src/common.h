@@ -27,6 +27,9 @@ bool log_open(const std::wstring &dir);
 void log_line(Log which, const char *fmt, ...);
 void log_checkpoint(const char *text); // 0.0.24.3: durable milestone line + flush every log to disk
 void crash_install(const std::wstring &dir);
+// Game Vault: every log line of this session also into one file Game Vault's problem reports carry (games\logs in the
+// family's shared folder); the files in LocalState keep growing across sessions and never reached a report
+void log_open_session(const std::wstring &file);
 std::string narrow(const std::wstring &w);
 std::wstring widen(const std::string &s);
 std::string win32_err(DWORD e);

@@ -311,6 +311,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         SetEnvironmentVariableW(L"VITOX_LOCALSTATE", local_state_.c_str()); // 0.0.24.98: dzn XBSC bisect progress file
         const bool logs_ok = log_open(local_state_);
         crash_install(local_state_);
+        try {   // Game Vault: this session's log where Game Vault's problem reports pick it up
+            const std::wstring shared = std::wstring(Windows::Storage::ApplicationData::Current().GetPublisherCacheFolder(L"games").Path()) + L"\\logs";
+            CreateDirectoryW(shared.c_str(), nullptr);
+            log_open_session(shared + L"\\PS Vita.log");
+        } catch (...) {
+        }
         g_state_path = local_state_ + L"\\session_state.txt";
 
         LARGE_INTEGER f, now;
