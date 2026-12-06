@@ -1,0 +1,31 @@
+diff --git a/src/fat16.cpp b/src/fat16.cpp
+index 3d6cf43..8a86108 100644
+--- a/src/fat16.cpp
++++ b/src/fat16.cpp
+@@ -207,7 +207,7 @@ namespace Fat16 {
+             for (std::intptr_t j = extended_entries.size() - 1; j >= 0; j--) {
+                 volatile int i = 0;
+ 
+-                while (extended_entries[j].name_part_1[i] != 0 && i < 5) {
++                while (i < 5 && extended_entries[j].name_part_1[i] != 0) {
+                     final_name += extended_entries[j].name_part_1[i++];
+                 }
+ 
+@@ -217,7 +217,7 @@ namespace Fat16 {
+                 
+                 i = 0;
+ 
+-                while (extended_entries[j].name_part_2[i] != 0 && i < 6) {
++                while (i < 6 && extended_entries[j].name_part_2[i] != 0) {
+                     final_name += extended_entries[j].name_part_2[i++];
+                 }
+                 
+@@ -227,7 +227,7 @@ namespace Fat16 {
+ 
+                 i = 0;
+ 
+-                while (extended_entries[j].name_part_3[i] != 0 && i < 2) {
++                while (i < 2 && extended_entries[j].name_part_3[i] != 0) {
+                     final_name += extended_entries[j].name_part_3[i++];
+                 }
+                 
