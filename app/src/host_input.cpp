@@ -10,6 +10,8 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Gaming.Input.h>
+#include <winrt/Windows.Storage.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <array>
@@ -184,6 +186,36 @@ void overlay_advance() {
         o.suppress |= cur; // what is still held when the menu closes must not reach the game
         vitox::log_line(vitox::Log::Core, "vitox overlay: CLOSED (%s)", why);
     };
+    // Game Vault 12-07 (bizzle6791 10-28: one combo back to Game Vault in every emulator): Menu + LB + RB held for
+    // 2 s, without View, is Return to Launcher confirmed (a game Game Vault started then goes back to Game Vault).
+    // Test hook: gv_leave.txt in LocalState.
+    {
+        static std::chrono::steady_clock::time_point since{}, file_poll{};
+        constexpr uint32_t kLeave = (1u << 6) | (1u << 9) | (1u << 10);
+        bool leave = false;
+        if ((cur & kLeave) != kLeave || (cur & (1u << 4)))
+            since = {};
+        else if (since == std::chrono::steady_clock::time_point{})
+            since = now;
+        else if (now - since >= std::chrono::seconds(2))
+            leave = true;
+        if (now - file_poll >= std::chrono::seconds(1)) {
+            file_poll = now;
+            try {
+                const std::wstring f = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path()) + L"\\gv_leave.txt";
+                if (DeleteFileW(f.c_str()))
+                    leave = true;
+            } catch (...) {
+            }
+        }
+        if (leave && o.enabled && !o.quit) {
+            since = {};
+            o.quit = true;
+            o.open = o.confirm = false;
+            o.suppress |= cur;
+            vitox::log_line(vitox::Log::Core, "Game Vault: Menu + LB + RB held, back to Game Vault");
+        }
+    }
     if (!o.enabled) {
         o.open = o.confirm = false;
     } else if (!o.quit) {
