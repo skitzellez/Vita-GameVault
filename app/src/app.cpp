@@ -16,6 +16,8 @@
 #include <eh.h>
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -30,6 +32,47 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.System.Profile.h>
 #include <winrt/Windows.UI.Core.h>
+
+// A launcher in the package may start Vita from this module (VitaTopMain, beside wWinMain) and pass this table.
+struct VitaBaseApi {
+    uint32_t size, version;
+    void (*log)(const wchar_t *line);
+    const char *(*av_version_info)();
+    const wchar_t *local_folder;
+    uint8_t *top_base;
+    uint64_t top_size;
+    const wchar_t *top_version;
+    const wchar_t *top_from;
+    void (*mark_good)();
+    void (*set_crash_filter)(long (*filter)(void *exception_pointers));
+};
+static const VitaBaseApi *g_gv_base = nullptr;
+
+// how the last run ended (LocalState\\run_state.txt): running, closed, suspended or crashed
+void gv_run_state(const char *state) {
+    if (!g_gv_base || !g_gv_base->local_folder)
+        return;
+    const std::wstring path = std::wstring(g_gv_base->local_folder) + L"\\run_state.txt";
+    const HANDLE f = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    DWORD written = 0;
+    WriteFile(f, state, static_cast<DWORD>(strlen(state)), &written, nullptr);
+    FlushFileBuffers(f);
+    CloseHandle(f);
+}
+
+// the crash filter log.cpp installs: Windows skips a filter in this module when the launcher loaded it, so the
+// launcher's own filter calls it
+static LONG(WINAPI *g_gv_crash_filter)(EXCEPTION_POINTERS *) = nullptr;
+void gv_use_crash_filter(LONG(WINAPI *filter)(EXCEPTION_POINTERS *)) {
+    g_gv_crash_filter = filter;
+    if (g_gv_base && g_gv_base->version >= 2 && g_gv_base->set_crash_filter)
+        g_gv_base->set_crash_filter([](void *p) -> long {
+            gv_run_state("crashed");
+            return g_gv_crash_filter ? g_gv_crash_filter(static_cast<EXCEPTION_POINTERS *>(p)) : EXCEPTION_CONTINUE_SEARCH;
+        });
+}
 
 using namespace winrt;
 using namespace winrt::Windows::ApplicationModel;
@@ -352,6 +395,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             log_checkpoint("m9a4 cp lifecycle: LeavingBackground");
         });
         CoreApplication::Exiting([](IInspectable const &, IInspectable const &) {
+            gv_run_state("closed");
             log_line(Log::Lifecycle, "Exiting");
             write_session_state("EXITED (Exiting)");
             log_checkpoint("m9a4 cp lifecycle: Exiting");
@@ -526,6 +570,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     }
 
     void OnSuspending(IInspectable const &, SuspendingEventArgs const &args) {
+        gv_run_state("suspended");
         log_line(Log::Lifecycle, "Suspending deadline_in_ms=%lld",
             static_cast<long long>((args.SuspendingOperation().Deadline() - clock::now()).count() / 10000));
         mem_snapshot("suspending");
@@ -536,6 +581,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     }
 
     void OnResuming(IInspectable const &, IInspectable const &) {
+        gv_run_state("running");
         log_line(Log::Lifecycle, "Resuming");
         write_session_state("RUNNING (resumed)");
         mem_snapshot("resuming");
@@ -659,6 +705,7 @@ private:
             CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
         gv_session_ = false;
         closed_ = true;
+        gv_run_state("closed");
         CoreApplication::Exit();
     }
 
@@ -783,6 +830,19 @@ private:
 
 int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     QueryPerformanceCounter(&g_process_start);
+    if (g_gv_base && g_gv_base->version >= 2) {
+        gv_run_state("running");
+        if (g_gv_base->mark_good)
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(45));
+                g_gv_base->mark_good();
+            }).detach();
+    }
     CoreApplication::Run(make<App>());
     return 0;
+}
+
+extern "C" __declspec(dllexport) int VitaTopMain(const VitaBaseApi *api) {
+    g_gv_base = api;
+    return wWinMain(nullptr, nullptr, nullptr, 0);
 }

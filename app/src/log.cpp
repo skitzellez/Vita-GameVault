@@ -10,6 +10,9 @@
 #include <share.h>
 #include <stdlib.h>
 
+extern "C" IMAGE_DOS_HEADER __ImageBase;  // this module (also when it is not the .exe)
+void gv_use_crash_filter(LONG(WINAPI *filter)(EXCEPTION_POINTERS *));  // app.cpp
+
 namespace vitox {
 
 namespace {
@@ -43,7 +46,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
         int n = snprintf(buf, sizeof(buf),
             "%04u-%02u-%02u %02u:%02u:%02u.%03u UNHANDLED EXCEPTION code=0x%08lX addr=%p exe_base=%p rip=%p nparams=%lu p0=0x%llx p1=0x%llx tid=%lu\r\n",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-            r->ExceptionCode, r->ExceptionAddress, static_cast<void *>(GetModuleHandleW(nullptr)),
+            r->ExceptionCode, r->ExceptionAddress, static_cast<void *>(&__ImageBase),
             reinterpret_cast<void *>(ep->ContextRecord ? ep->ContextRecord->Rip : 0), r->NumberParameters,
             static_cast<unsigned long long>(r->NumberParameters > 0 ? r->ExceptionInformation[0] : 0),
             static_cast<unsigned long long>(r->NumberParameters > 1 ? r->ExceptionInformation[1] : 0),
@@ -244,6 +247,7 @@ void crash_install(const std::wstring &dir) {
     const std::wstring path = dir + L"\\crash_log.txt";
     g_crash = CreateFile2(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, OPEN_ALWAYS, nullptr);
     SetUnhandledExceptionFilter(crash_filter);
+    ::gv_use_crash_filter(crash_filter);
     // 0.0.24.50: non-exception process-end paths (diagnostics only)
     std::set_terminate(on_terminate);
     signal(SIGABRT, on_abort);

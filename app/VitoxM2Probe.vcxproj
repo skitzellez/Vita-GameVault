@@ -85,6 +85,7 @@
   <ItemGroup>
     <ClInclude Include="src\common.h" />
     <ClCompile Include="src\app.cpp" />
+    <ClCompile Include="src\gv_module_throw.cpp" />
     <ClCompile Include="src\log.cpp" />
     <ClCompile Include="src\probe_api.cpp" />
     <ClCompile Include="src\probe_fs.cpp" />
