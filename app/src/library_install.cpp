@@ -212,6 +212,20 @@ bool path_exists(const fs::path &p) {
     return fs::exists(p, ec);
 }
 
+// 12-11: what the player sees when a game file cannot be opened (plain words, the code at the end for reports)
+std::wstring open_failed_message(const std::wstring &name, winrt::hresult code) {
+    const int32_t c = static_cast<int32_t>(code);
+    wchar_t hex[16];
+    swprintf_s(hex, L"0x%08lX", static_cast<unsigned long>(c));
+    if (c == HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT) || c == HRESULT_FROM_WIN32(ERROR_DISK_CORRUPT) || c == HRESULT_FROM_WIN32(ERROR_CRC))
+        return L"“" + name + L"” could not be read: the USB drive reports damage. Check the drive on a PC (Properties > Tools > Check), then copy the game again. (" + hex + L")";
+    if (c == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || c == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+        return L"“" + name + L"” was not found. Is the USB drive still plugged in? (" + hex + L")";
+    if (c == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) || c == E_ACCESSDENIED)
+        return L"“" + name + L"” could not be opened (access denied). If it is a folder, zip it on a PC and try the zip. (" + hex + L")";
+    return L"“" + name + L"” could not be opened. (" + hex + L")";
+}
+
 // a zip entry name is used under a destination folder only when it cannot leave it
 bool safe_relative(const std::string &rel) {
     if (rel.empty() || rel[0] == '/' || rel.find(':') != std::string::npos)
@@ -399,7 +413,15 @@ struct Installer::Impl {
                 f();
             } catch (winrt::hresult_error const &e) {
                 log_line(Log::Lifecycle, "installer: WinRT error 0x%08lX %s", static_cast<unsigned long>(e.code()), narrow(std::wstring(e.message())).c_str());
-                set_phase(Phase::Done, L"Error: " + std::wstring(e.message()));
+                const int32_t c = static_cast<int32_t>(e.code());
+                const bool file_error = c == HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT) || c == HRESULT_FROM_WIN32(ERROR_DISK_CORRUPT) ||
+                    c == HRESULT_FROM_WIN32(ERROR_CRC) || c == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || c == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+                std::wstring name;
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    name = s.archive;
+                }
+                set_phase(Phase::Done, file_error ? open_failed_message(name, e.code()) : L"Error: " + std::wstring(e.message()));
             } catch (std::exception const &e) {
                 log_line(Log::Lifecycle, "installer: error %s", e.what());
                 set_phase(Phase::Done, L"Error: " + widen(e.what()));
@@ -607,7 +629,31 @@ struct Installer::Impl {
             GetFileSizeEx(reader->h, &sz);
             reader->size = static_cast<uint64_t>(sz.QuadPart);
         } else {
-            reader->stream = src.file.OpenReadAsync().get();
+            // 12-11: no StorageFile either (a folder, a missing file, a damaged drive): say why instead of using an
+            // empty handle (crashed on GypsyCrusader's J-STARS folder)
+            winrt::Windows::Storage::StorageFile sf = src.file;
+            winrt::hresult why = HRESULT_FROM_WIN32(open_err);
+            if (!sf) {
+                try {
+                    sf = winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(src.path).get();
+                } catch (winrt::hresult_error const &e) {
+                    why = e.code();
+                }
+            }
+            if (sf) {
+                try {
+                    reader->stream = sf.OpenReadAsync().get();
+                } catch (winrt::hresult_error const &e) {
+                    why = e.code();
+                }
+            }
+            if (!reader->stream) {
+                reader.reset();
+                log_line(Log::Lifecycle, "installer: cannot open '%s' (CreateFileFromApp error %lu, then 0x%08lX)", narrow(src.path).c_str(),
+                    static_cast<unsigned long>(open_err), static_cast<unsigned long>(static_cast<int32_t>(why)));
+                set_phase(Phase::Done, open_failed_message(src.info.name, why));
+                return;
+            }
             reader->size = reader->stream.Size();
         }
         log_line(Log::Lifecycle, "installer: open '%s' %llu B via %s", narrow(src.path).c_str(), static_cast<unsigned long long>(reader->size),
@@ -654,7 +700,24 @@ struct Installer::Impl {
         log_line(Log::Lifecycle, "installer: '%s' %u entr(ies), %u content root(s)", narrow(src.info.name).c_str(), static_cast<unsigned>(entries.size()),
             static_cast<unsigned>(kept.size()));
         if (kept.empty()) {
-            set_phase(Phase::Done, L"No Vita game, update, DLC or homebrew app in “" + src.info.name + L"” (no sce_sys/param.sfo inside).");
+            // 12-11 (GypsyCrusader: "games in zip files just don't open"): log what IS inside and name the usual cases
+            std::wstring inner;
+            for (size_t i = 0; i < entries.size() && i < 12; ++i)
+                log_line(Log::Lifecycle, "installer:   entry '%s' %llu B", entries[i].name.c_str(), static_cast<unsigned long long>(entries[i].size));
+            for (const Entry &e : entries) {
+                const std::wstring w = widen(e.name);
+                if (ends_with_ci(w, L".zip") || ends_with_ci(w, L".vpk") || ends_with_ci(w, L".rar") || ends_with_ci(w, L".7z") ||
+                    ends_with_ci(w, L".pkg")) {
+                    inner = w;
+                    break;
+                }
+            }
+            if (!inner.empty() && ends_with_ci(inner, L".pkg"))
+                set_phase(Phase::Done, L"“" + src.info.name + L"” holds a PSN .pkg file. Vitox needs the game unpacked: a NoNpDrm folder, a .vpk, or a zip of the game's folder.");
+            else if (!inner.empty())
+                set_phase(Phase::Done, L"“" + src.info.name + L"” holds another archive (" + inner + L"). Unzip it on a PC and use what is inside.");
+            else
+                set_phase(Phase::Done, L"No Vita game in “" + src.info.name + L"”: it has no sce_sys/param.sfo. It may be only an update or patch, not the game.");
             return;
         }
         // pass 1: identity of every root
@@ -1187,8 +1250,16 @@ void Installer::use_path(const std::wstring &given) {
     m.join();
     m.stop = false;
     m.close_zip();
+    // 12-11 (GypsyCrusader): std::filesystem can fail on a USB drive the app reaches only through the FromApp calls; a
+    // game folder taken for a file was then opened as one and crashed. Ask the FromApp way as well.
     std::error_code dec;
-    m.folder_src = std::filesystem::is_directory(path, dec) ? path : std::wstring();
+    bool is_dir = std::filesystem::is_directory(path, dec);
+    if (!is_dir) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (GetFileAttributesExFromAppW(path.c_str(), GetFileExInfoStandard, &fa))
+            is_dir = (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    m.folder_src = is_dir ? path : std::wstring();
     Source src;
     src.path = path;
     const size_t cut = path.find_last_of(L"\\/");

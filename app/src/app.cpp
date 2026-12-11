@@ -615,6 +615,24 @@ private:
             return s;
         }(package_version_);
         host.local_state = local_state_;
+        // Test hook (12-11): gv_test_start.txt in LocalState = one path (UTF-8) read as if Game Vault had asked for it,
+        // without the way back; the file is removed first, so it runs once.
+        if (!gv_new_) {
+            const std::wstring hook = local_state_ + L"\\gv_test_start.txt";
+            std::string line;
+            {
+                std::ifstream f(hook);
+                std::getline(f, line);
+            }
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' '))
+                line.pop_back();
+            if (!line.empty()) {
+                DeleteFileW(hook.c_str());
+                gv_archive_ = widen(line);
+                gv_new_ = true;
+                log_line(Log::Lifecycle, "Game Vault: test hook start %s", line.c_str());
+            }
+        }
         host.closed = [this] { return closed_ || gv_new_; }; // a game from Game Vault leaves the library at once
         host.visible = [this] { return visible_; };
         unsigned sessions = 0;
