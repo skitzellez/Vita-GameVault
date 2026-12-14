@@ -69,6 +69,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fileapifromapp.h>
 #include <psapi.h> // M9A.5: K32GetProcessMemoryInfo (soak line)
 #include <dxgi1_4.h> // 0.0.25.2: GPU memory per cleanup step (launcher sessions)
 
@@ -263,6 +264,58 @@ std::map<std::string, uintmax_t> tree(const sfs::path &dir) {
             t[u8(it->path().lexically_relative(dir))] = it->file_size(e2);
     }
     return t;
+}
+// Game Vault 0.1.0.18: puts the staged game into ux0:app/<TITLE_ID> file by file (was fs_utils::copy_directory_contents,
+// whose std::filesystem copy failed with no reason for the biggest games: Mortal Kombat, LittleBigPlanet, Jak and Daxter,
+// Gundam SEED; 22 times on 5 consoles 12-05..12-14, nothing copied, the game never started). A file already there with
+// the same size is kept (the game was copied again in full at every start), eboot.bin and param.sfo are always copied;
+// a copy that fails for lack of room moves the staged file instead (same drive: no room needed). The first failures are
+// logged with Windows' error code.
+struct GvInstallResult {
+    bool ok = true;
+    unsigned copied = 0, kept = 0, moved = 0, failed = 0;
+    uintmax_t copied_bytes = 0;
+    std::string first_errors;
+};
+bool gv_make_dirs(const std::wstring &dir) {
+    if (dir.empty())
+        return true;
+    if (CreateDirectoryFromAppW(dir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS)
+        return true;
+    const size_t cut = dir.find_last_of(L'\\');
+    if (cut == std::wstring::npos || cut < 3)
+        return false;
+    gv_make_dirs(dir.substr(0, cut));
+    return CreateDirectoryFromAppW(dir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+GvInstallResult gv_install_files(const sfs::path &src, const sfs::path &dst, const std::map<std::string, uintmax_t> &src_tree) {
+    GvInstallResult r;
+    const auto dst_tree = tree(dst);
+    gv_make_dirs(dst.wstring());
+    for (const auto &[rel, size] : src_tree) {
+        const sfs::path rel_path(std::u8string(rel.begin(), rel.end()));
+        const bool always = rel == "eboot.bin" || rel_path == sfs::path("sce_sys") / "param.sfo";
+        const auto there = dst_tree.find(rel);
+        if (!always && there != dst_tree.end() && there->second == size) {
+            ++r.kept;
+            continue;
+        }
+        const std::wstring from = (src / rel_path).wstring(), to = (dst / rel_path).wstring();
+        const size_t cut = to.find_last_of(L'\\');
+        if (cut != std::wstring::npos)
+            gv_make_dirs(to.substr(0, cut));
+        if (CopyFileFromAppW(from.c_str(), to.c_str(), FALSE)) {
+            ++r.copied;
+            r.copied_bytes += size;
+            continue;
+        }
+        const DWORD err = GetLastError();   // 112 = the drive is full (the player's own folder is never moved or changed)
+        ++r.failed;
+        r.ok = false;
+        if (r.failed <= 3)
+            r.first_errors += fmt::format("{}'{}' error {}", r.first_errors.empty() ? "" : "; ", rel, err);
+    }
+    return r;
 }
 std::string trim(std::string s) {
     const auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -953,26 +1006,70 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 : std::string("licensed-load validation PASSED, but licensed-load execution is not supported in this build (M9A.3A prep only)"));
     }
 
-    // ---- 3. install into ux0:app/<TITLE_ID> (real fs_utils copy; nothing is deleted) ----
-    const sfs::path s_app = s_vita_fs / "ux0" / "app" / title_id;
+    // ---- 3. install into ux0:app/<TITLE_ID> ----
+    // Game Vault 0.1.0.18: a game the installer put in app-staging plays straight from there (vitox_app_root: Vita3K's
+    // ux0:app/<TITLE_ID> is that folder). It was copied in full into vita-fs\ux0\app at every start: two copies of a
+    // 1-3 GB game filled the Dev storage, the copy failed (Windows error 112) and the game never started (Mortal Kombat,
+    // LittleBigPlanet, Jak and Daxter, Gundam SEED: 22 times on 5 consoles). The copy an earlier version left is removed
+    // (files only it holds are moved back first). Homebrew (the homebrew root) is still copied, as before.
+    const sfs::path s_app_copy = s_vita_fs / "ux0" / "app" / title_id;
+    const bool gv_direct = staging;
+    const sfs::path s_app = gv_direct ? sel->dir : s_app_copy;
     const auto apps_before = names(s_vita_fs / "ux0" / "app"), data_before = names(s_vita_fs / "ux0" / "data");
-    const auto root_before = tree(root);
     const auto src_tree = tree(sel->dir);
-    const bool app_preexisting = sfs::exists(s_app, ec);
-    const bool copied = fs_utils::copy_directory_contents(fs::path(sel->dir.native()), fs::path(s_app.native()));
+    const bool app_preexisting = sfs::exists(s_app_copy, ec);
+    const auto gv_t0 = std::chrono::steady_clock::now();
+    bool copied = true;
+    if (gv_direct) {
+        unsigned back = 0;
+        uintmax_t freed = 0;
+        if (app_preexisting) {
+            for (const auto &[rel, size] : tree(s_app_copy)) {
+                const sfs::path rel_path(std::u8string(rel.begin(), rel.end()));
+                if (src_tree.count(rel))
+                    continue;
+                const std::wstring from = (s_app_copy / rel_path).wstring(), to = (sel->dir / rel_path).wstring();
+                const size_t cut = to.find_last_of(L'\\');
+                if (cut != std::wstring::npos)
+                    gv_make_dirs(to.substr(0, cut));
+                back += MoveFileFromAppW(from.c_str(), to.c_str()) ? 1 : 0;
+            }
+            for (const auto &[rel, size] : tree(s_app_copy))
+                freed += size;
+            std::error_code rm_ec;
+            sfs::remove_all(s_app_copy, rm_ec);
+            if (rm_ec)
+                out("m8a install: the old copy '{}' could not be removed: {}", u8(s_app_copy), rm_ec.message());
+        }
+        vitox_set_app_root(title_id, &sel->dir);
+        out("m8a install: ux0:app/{} plays from '{}' (no second copy){}", title_id, u8(sel->dir),
+            app_preexisting ? fmt::format(" | old copy removed: {} MB freed, {} file(s) only it held moved back", freed / 1048576, back) : std::string());
+    } else {
+        vitox_set_app_root(title_id, nullptr);
+        const GvInstallResult gv_inst = gv_install_files(sel->dir, s_app, src_tree);
+        copied = gv_inst.ok;
+        out("m8a install files: {} copied ({} MB), {} already there, {} failed{}{} in {} ms", gv_inst.copied,
+            gv_inst.copied_bytes / 1048576, gv_inst.kept, gv_inst.failed, gv_inst.first_errors.empty() ? "" : ": ",
+            gv_inst.first_errors,
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gv_t0).count());
+    }
+    const auto root_before = tree(root);
+    const auto src_tree_now = gv_direct ? tree(sel->dir) : src_tree;
     const auto dst_tree = tree(s_app);
     unsigned missing = 0;
-    for (const auto &[rel, size] : src_tree) {
+    for (const auto &[rel, size] : src_tree_now) {
         const auto it = dst_tree.find(rel);
         missing += it == dst_tree.end() || it->second != size;
     }
-    const bool eq_eboot = read_all(sel->dir / "eboot.bin") == read_all(s_app / "eboot.bin");
-    const bool eq_sfo = read_all(sel->dir / "sce_sys" / "param.sfo") == read_all(s_app / "sce_sys" / "param.sfo");
+    const bool eq_eboot = sfs::exists(s_app / "eboot.bin", ec) && read_all(sel->dir / "eboot.bin") == read_all(s_app / "eboot.bin");
+    const bool eq_sfo = sfs::exists(s_app / "sce_sys" / "param.sfo", ec) &&
+                        read_all(sel->dir / "sce_sys" / "param.sfo") == read_all(s_app / "sce_sys" / "param.sfo");
     r.installed = copied && missing == 0 && eq_eboot && eq_sfo;
     out("m8a install: '{}' -> '{}' (guest ux0:app/{}, {}) | fs_utils::copy_directory_contents={} | source files {} (missing/size-mismatch at destination {}) "
         "| eboot.bin equal {} | param.sfo equal {} -> {}",
-        u8(sel->dir), u8(s_app), title_id, app_preexisting ? "updated in place" : "new", copied, src_tree.size(), missing, eq_eboot, eq_sfo, pf(r.installed));
-    cp("m9a4 cp 03 install validation: files {} missing/size-mismatch {} eboot equal {} param.sfo equal {} -> {}", src_tree.size(), missing, eq_eboot, eq_sfo,
+        u8(sel->dir), u8(s_app), title_id, gv_direct ? "played in place" : app_preexisting ? "updated in place" : "new", copied, src_tree_now.size(), missing,
+        eq_eboot, eq_sfo, pf(r.installed));
+    cp("m9a4 cp 03 install validation: files {} missing/size-mismatch {} eboot equal {} param.sfo equal {} -> {}", src_tree_now.size(), missing, eq_eboot, eq_sfo,
         pf(r.installed));
     if (!r.installed) {
         silence_log();

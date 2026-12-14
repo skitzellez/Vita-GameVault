@@ -581,6 +581,23 @@ vitox_substitute(vita3k/io/src/device.cpp m8c_device.cpp
     if (const std::filesystem::path *fw = vitox_firmware_root();
         fw && (dev == VitaIoDevice::os0 || dev == VitaIoDevice::vs0 || dev == VitaIoDevice::sa0 || dev == VitaIoDevice::pd0))
         return fs_utils::construct_file_name(fs::path(fw->native()), get_device_string(dev, false), path, ext);
+    // Game Vault 0.1.0.18: ux0:app/<TITLE_ID>/... from the installer's folder while one is set (vitox_app_root)
+    if (dev == VitaIoDevice::ux0) {
+        auto it = path.begin();
+        while (it != path.end() && (it->empty() || *it == "/" || *it == "\\"))
+            ++it;
+        if (it != path.end() && *it == "app") {
+            ++it;
+            if (it != path.end()) {
+                if (const std::filesystem::path *app = vitox_app_root(fs_utils::path_to_utf8(*it))) {
+                    fs::path rest;
+                    for (++it; it != path.end(); ++it)
+                        rest /= *it;
+                    return fs_utils::construct_file_name(fs::path(app->native()), fs::path(), rest, ext);
+                }
+            }
+        }
+    }
 #endif
     return fs_utils::construct_file_name(base_path, get_device_string(dev, false), path, ext);
 }]=])
