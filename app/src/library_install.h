@@ -79,6 +79,7 @@ struct Item {
     unsigned files = 0;
     bool installable = true;
     bool replaces = false;    // already installed: replaced (an update: merged over the game)
+    bool cut_off = false;     // installed, but the console storage ran full then: removed and installed again
     std::wstring problem;     // why it cannot be installed (installable = false)
     std::wstring note;        // a remark that does not block (e.g. the game of a DLC is not installed yet)
     // 0.0.29.1: a NoNpDrm dump (PFS-encrypted, license sce_sys/package/work.bin): decrypted while installing, as upstream

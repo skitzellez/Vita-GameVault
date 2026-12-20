@@ -147,6 +147,7 @@ namespace {
 
 constexpr uint32_t kMaxFiles = 400; // archives listed per drive
 constexpr uint64_t kSpaceMargin = 256ull * 1024 * 1024;
+constexpr uint64_t kFolderMargin = 64ull * 1024 * 1024; // a game folder: nothing but its own files is written
 
 std::string trim(std::string s) {
     while (!s.empty() && (s.back() == '\0' || s.back() == ' ' || s.back() == '\r' || s.back() == '\n' || s.back() == '\t'))
@@ -309,6 +310,33 @@ struct Root {
 
 } // namespace
 
+// Game Vault · PS Vita: the first file of `dst` that is shorter than the same file in `src` ("" = none). psvpfsparser does
+// not notice a full disk: it goes on, and leaves the rest of the game as empty files (2026-12-20: Ridge Racer, 345 of
+// 777 MB, was "installed" and stayed black at every start). A good install has the very same sizes.
+// only_empty: an installed game, whose files an update may have made shorter: empty ones only
+std::wstring first_cut_file(const fs::path &src, const fs::path &dst, bool only_empty) {
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(src, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code e1, e2;
+        if (!it->is_regular_file(e1))
+            continue;
+        const fs::path rel = it->path().lexically_relative(src);
+        const uintmax_t want = it->file_size(e1), have = fs::file_size(dst / rel, e2);
+        if (!e1 && !e2 && (only_empty ? want && !have : have < want))
+            return rel.wstring();
+    }
+    return {};
+}
+
+uint64_t folder_bytes(const fs::path &dir) {
+    uint64_t n = 0;
+    std::error_code ec;
+    for (auto e = fs::recursive_directory_iterator(dir, ec); !ec && e != fs::recursive_directory_iterator(); e.increment(ec))
+        if (std::error_code e2; e->is_regular_file(e2))
+            n += e->file_size(e2);
+    return n;
+}
+
 struct Installer::Impl {
     std::wstring dev;
     mutable std::mutex m;
@@ -348,6 +376,13 @@ struct Installer::Impl {
         const fs::path dest = it.kind == Kind::Game ? fs::path(dev) / L"app-staging" / it.title_id : homebrew_dest(tid);
         it.dest = dest.wstring();
         it.replaces = path_exists(dest);
+        uint64_t cut_bytes = 0; // a cut-off install's files: it goes before the new one is written
+        if (it.replaces && it.installable)
+            if (const std::wstring cut = first_cut_file(dir, dest, true); !cut.empty()) {
+                log_line(Log::Lifecycle, "installer: the installed %s is cut off (%s is empty): installed again", tid.c_str(), narrow(cut).c_str());
+                it.replaces = false, it.cut_off = true;
+                cut_bytes = folder_bytes(dest);
+            }
         if (it.installable && path_exists(dir / L"sce_sys" / L"package" / L"work.bin"))
             it.nonpdrm = true, it.note = L"Encrypted (NoNpDrm): decrypted while installing";
         log_line(Log::Lifecycle, "installer: folder %s '%s' v%s %llu B %u file(s) -> %s%s%s", tid.c_str(), narrow(it.title).c_str(), narrow(it.version).c_str(),
@@ -359,9 +394,15 @@ struct Installer::Impl {
         s.installed = s.failed = 0;
         s.cancelled = s.cancelling = false;
         s.select_title_id.clear();
+        // the folder is read where it is (a NoNpDrm one too), so its own size is all that is written
+        ULARGE_INTEGER avail{}, total{}, free_all{};
+        const bool got_space = GetDiskFreeSpaceExW(dev.c_str(), &avail, &total, &free_all) != 0;
         s.need_bytes = it.bytes;
-        s.free_bytes = ~uint64_t(0);
-        s.space_ok = true;
+        s.free_bytes = got_space ? avail.QuadPart + cut_bytes : ~uint64_t(0);
+        s.space_ok = !got_space || it.bytes + kFolderMargin <= s.free_bytes;
+        if (!s.space_ok && !it.replaces)
+            log_line(Log::Lifecycle, "installer: no room for %s: needs %llu MB, %llu MB free", tid.c_str(),
+                static_cast<unsigned long long>(it.bytes >> 20), static_cast<unsigned long long>(s.free_bytes >> 20));
         s.phase = it.installable ? Phase::Confirm : Phase::Done;
         if (!it.installable)
             s.message = it.problem;
@@ -774,6 +815,7 @@ struct Installer::Impl {
         const fs::path staging = fs::path(dev) / L"app-staging";
         const fs::path licenses = fs::path(dev) / L"vita-fs" / L"ux0" / L"license";
         static const wchar_t kNonPdrmNote[] = L"Encrypted (NoNpDrm): decrypted while installing";
+        uint64_t cut_bytes = 0; // cut-off installs' files: they go before the new ones are written
         for (size_t i = 0; i < items.size(); ++i) {
             Item &it = items[i];
             const Root &r = roots[i];
@@ -795,6 +837,16 @@ struct Installer::Impl {
                     if (std::wstring e = exec_problem(r, it.kind == Kind::Game); !e.empty())
                         it.installable = false, it.problem = e;
                 it.replaces = path_exists(dest);
+                if (it.replaces && it.installable)
+                    for (size_t e : r.entries) { // a cut-off install (first_cut_file): the same files, some of them empty
+                        std::error_code e2;
+                        if (entries[e].size && fs::file_size(dest / widen(entries[e].name.substr(r.prefix.size())), e2) == 0 && !e2) {
+                            log_line(Log::Lifecycle, "installer: the installed %s is cut off (%s is empty): installed again", tid.c_str(), entries[e].name.c_str());
+                            it.replaces = false, it.cut_off = true;
+                            cut_bytes += folder_bytes(dest);
+                            break;
+                        }
+                    }
                 break;
             case Kind::Update:
                 dest = staging / it.title_id;
@@ -852,8 +904,8 @@ struct Installer::Impl {
         std::lock_guard<std::mutex> lock(m);
         s.items = std::move(items);
         s.need_bytes = need;
-        s.free_bytes = got_space ? avail.QuadPart : 0;
-        s.space_ok = !got_space || need + kSpaceMargin <= avail.QuadPart;
+        s.free_bytes = got_space ? avail.QuadPart + cut_bytes : 0;
+        s.space_ok = !got_space || need + kSpaceMargin <= s.free_bytes;
         s.message.clear();
         s.phase = Phase::Confirm;
         ++s.version;
@@ -953,6 +1005,8 @@ struct Installer::Impl {
             ok ? "OK" : e, static_cast<unsigned long long>(GetTickCount64() - t0));
         if (!ok)
             return strcmp(e, "cancelled") == 0 ? L"cancelled" : widen(e);
+        if (const std::wstring cut = first_cut_file(enc, dec, false); !cut.empty())
+            return L"writing " + cut + L" failed (is the console storage full?)";
         if (it.kind != Kind::Update) {
             // upstream copy_license: <license content_id>.rif in ux0:license/<content_id[7:16]>
             std::ifstream f(lic, std::ios::binary);
@@ -1013,6 +1067,8 @@ struct Installer::Impl {
             if (stop) {
                 err = L"cancelled";
             } else {
+                if (it.cut_off)
+                    fs::remove_all(dest, ec); // the rest of an install that ran out of room: its space is needed now
                 fs::remove_all(tmp, ec);
                 fs::create_directories(tmp, ec);
                 const auto t0 = GetTickCount64();
