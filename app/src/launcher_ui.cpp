@@ -12,6 +12,9 @@
 #include "game_config.h"     // 0.0.30.0: the game menu (Menu on a library card)
 #include "steamgriddb.h"
 #include "firmware_setup.h" // 0.0.33.0: first-run firmware setup
+#include "launcher_sound.h" // 0.2.0.74: UI sounds
+#include "ui_theme.h"       // 0.3.0.11: Konami-code orange theme
+#include "ds4_bridge.h"     // 0.3.1.0: Settings > DS4 Bridge
 
 #include <vitox_host_input.h>
 #include <vitox_host_text.h>
@@ -52,6 +55,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 D2D1_COLOR_F rgba(uint32_t rgb, float a = 1.0f) {
+    rgb = theme::rgb(rgb); // 0.3.0.11: Konami-code orange theme (no-op unless entered this run)
     return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
 }
 
@@ -69,7 +73,7 @@ struct BgConstants {
     float screen[2], time, k;
     float parallax[2], glow, hue;
     float card[4];
-    float radius, fade, pad[2];
+    float radius, fade, orange, pad; // 0.3.0.11: orange = Konami-code theme flag
 };
 static_assert(sizeof(BgConstants) % 16 == 0, "cbuffer size");
 
@@ -224,12 +228,18 @@ struct LauncherUi::Impl {
     VitoxPadReading pad{}; // this frame's raw reading (the Input page draws it)
 
     // ---- 0.0.26.0 settings pages ----
-    enum class Page { Menu, Input, Artwork, Browser, Graphics, Stats, Shaders, Library };
+    enum class Page { Menu, Input, Artwork, Browser, Graphics, Stats, Shaders, Library, Ds4 };
     Page page = Page::Menu;
     float page_anim = 1;
     int menu_sel = 0; // kMenuInput, kMenuGraphics, kMenuShaders, kMenuStats, kMenuLibrary, kMenuArtwork, kMenuAbout
-    static constexpr int kMenuInput = 0, kMenuGraphics = 1, kMenuShaders = 2, kMenuStats = 3, kMenuLibrary = 4, kMenuArtwork = 5, kMenuAbout = 6,
-                         kMenuRows = 7;
+    // 0.3.1.0: + DS4 Bridge after Input (eight rows)
+#if VITOX_DS4
+    static constexpr int kMenuInput = 0, kMenuDs4 = 1, kMenuGraphics = 2, kMenuShaders = 3, kMenuStats = 4, kMenuLibrary = 5, kMenuArtwork = 6,
+                         kMenuAbout = 7, kMenuRows = 8;
+#else // Vitox 0.4: no DS4 Bridge row (seven rows)
+    static constexpr int kMenuInput = 0, kMenuDs4 = -1, kMenuGraphics = 1, kMenuShaders = 2, kMenuStats = 3, kMenuLibrary = 4, kMenuArtwork = 5,
+                         kMenuAbout = 6, kMenuRows = 7;
+#endif
     int lib_force = -1; // prerender only: draw the Library page as if homebrew were shown (1) / hidden (0)
     // ---- 0.0.29.0 the USB installer (a modal over the library) ----
     std::unique_ptr<install::Installer> inst;
@@ -245,6 +255,26 @@ struct LauncherUi::Impl {
     bool fw_open = false;
     float fw_anim = 0;
     bool fw_busy() const { return fw_open && (fws.phase == firmware::Phase::Scanning || fws.phase == firmware::Phase::Copying || fws.phase == firmware::Phase::Installing); }
+    // 0.3.0.11: the Konami code, fed with the newly pressed buttons of each frame; true on the frame it completes
+    int konami_pos = 0;
+    bool konami(uint32_t edge) {
+        static constexpr uint32_t seq[10] = { kDUp, kDUp, kDDown, kDDown, kDLeft, kDRight, kDLeft, kDRight, kB, kA };
+        edge &= kA | kB | kX | kY | kLB | kRB | kView | kMenu | kL3 | kR3 | kDUp | kDDown | kDLeft | kDRight;
+        if (!edge || theme::orange())
+            return false;
+        if (edge == seq[konami_pos])
+            ++konami_pos;
+        else if (edge == kDUp)
+            konami_pos = konami_pos == 2 ? 2 : 1; // "Up Up Up ..." still counts as the first two
+        else
+            konami_pos = 0;
+        if (konami_pos < 10)
+            return false;
+        konami_pos = 0;
+        theme::set_orange();
+        return true;
+    }
+
     void fw_buttons(uint32_t edge) {
         using firmware::Phase;
         if (fw_busy())
@@ -319,9 +349,9 @@ struct LauncherUi::Impl {
     std::wstring gm_error;
     uint64_t gm_freed = 0;
     bool gm_shared = false;
-    static constexpr int kGmRows = 6; // resolution, async, pre-warm, overlay, reset, uninstall
+    static constexpr int kGmRows = 7; // resolution, async, pre-warm, overlay, frame rate (0.2.0.46), reset, uninstall
     // ---- 0.1.1.0 Settings > Library: the USB install folder (row 1) and its folder picker ----
-    int lib_row = 0; // 0 = Show Homebrew, 1 = USB Install Folder
+    int lib_row = 0; // 0 = Show Homebrew, 1 = USB Install Folder, 2 = Launcher Sounds (0.3.0.0)
     bool fp_open = false;
     float fp_anim = 0;
     std::unique_ptr<install::FolderBrowser> fp;
@@ -330,6 +360,8 @@ struct LauncherUi::Impl {
     std::wstring fp_return; // after "up": the entry to select again (the folder we came from)
     int shader_row = 0; // 0.0.28.3 Shader Compilation page: 0 = asynchronous compilation, 1 = pre-warm at launch
     int stats_row = 0; // 0.0.28.0 Statistics page: 0 = the toggle, 1 = the display mode
+    int ds4_row = 0;   // 0.3.1.0 DS4 Bridge page: 0 enable, 1 bridge, 2 rear touch, 3 touch indicator (0.4.0.2), 4 debug overlay
+    float ds4_discover_t = 0; // seconds since the page last asked for a discovery
     float gfx_thumb = -1; // animated slider thumb position 0..1 (-1 = snap on first draw)
     float gfx_bump = 0;   // 1 when an adjustment hits an end of the range, decays
     std::wstring local_state, version;
@@ -348,7 +380,7 @@ struct LauncherUi::Impl {
     int art_sel = 0; // 0 = the key row, 1.. = apps
     float art_scroll = 0;
     // text entry (system keyboard through host_text.cpp)
-    enum class EditTarget { None, Key, Search } editing = EditTarget::None;
+    enum class EditTarget { None, Key, Search, Ds4Ip } editing = EditTarget::None;
     std::wstring edit_text;
     float edit_t = 0;
     bool edit_seen_visible = false;
@@ -866,15 +898,93 @@ struct LauncherUi::Impl {
         dc->FillRoundedRectangle({ R(x0, y0, x1, y1), r * k, r * k }, g.get());
     }
     // a controller button glyph + label; returns the width used
+    // ---- 0.4.0.2: DS4 button style for the hints (host_pad_ds4_glyphs: the DS4 was used last) ----
+    // face buttons: 0 Cross (A), 1 Circle (B), 2 Square (X), 3 Triangle (Y); -1 = not a face button
+    static int face_of(const wchar_t *g) {
+        if (!g || !g[0] || g[1])
+            return -1;
+        switch (g[0]) {
+        case L'A': return 0;
+        case L'B': return 1;
+        case L'X': return 2;
+        case L'Y': return 3;
+        default: return -1;
+        }
+    }
+    static uint32_t face_color(int f) {
+        static const uint32_t c[4] = { 0x7CB2F0, 0xFF6B7D, 0xF49BD8, 0x3FDDB0 }; // PlayStation blue, red, pink, green
+        return c[f & 3];
+    }
+    // the DS4 name of a non-face glyph (shoulders, triggers, Share / Options); the glyph itself otherwise
+    static const wchar_t *ds4_name(const wchar_t *g) {
+        if (!wcscmp(g, L"LB")) return L"L1";
+        if (!wcscmp(g, L"RB")) return L"R1";
+        if (!wcscmp(g, L"LT")) return L"L2";
+        if (!wcscmp(g, L"RT")) return L"R2";
+        if (!wcscmp(g, L"\u29C9")) return L"SHARE"; // (Options keeps its three-line icon: the DS4 button has it too)
+        return g;
+    }
+    // a PlayStation face symbol, outlined, centred at (cx, cy); s = half size
+    void face_symbol(float cx, float cy, float s, int f, D2D1_COLOR_F col, float w) {
+        brush->SetColor(col);
+        if (f == 0) {
+            dc->DrawLine({ (cx - s) * k, (cy - s) * k }, { (cx + s) * k, (cy + s) * k }, brush.get(), w * k, round_stroke.get());
+            dc->DrawLine({ (cx - s) * k, (cy + s) * k }, { (cx + s) * k, (cy - s) * k }, brush.get(), w * k, round_stroke.get());
+        } else if (f == 1) {
+            dc->DrawEllipse(D2D1::Ellipse({ cx * k, cy * k }, s * 1.08f * k, s * 1.08f * k), brush.get(), w * k);
+        } else if (f == 2) {
+            dc->DrawRectangle(R(cx - s * 0.95f, cy - s * 0.95f, cx + s * 0.95f, cy + s * 0.95f), brush.get(), w * k);
+        } else {
+            com_ptr<ID2D1PathGeometry> g;
+            d2d_factory->CreatePathGeometry(g.put());
+            com_ptr<ID2D1GeometrySink> sink;
+            g->Open(sink.put());
+            const float h = s * 1.15f;
+            sink->BeginFigure({ cx * k, (cy - h) * k }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine({ (cx + h * 1.08f) * k, (cy + h * 0.78f) * k });
+            sink->AddLine({ (cx - h * 1.08f) * k, (cy + h * 0.78f) * k });
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            dc->DrawGeometry(g.get(), brush.get(), w * k, round_stroke.get());
+        }
+    }
+    // a round DS4 face button: dark disc, faint rim, coloured symbol
+    void ds4_face_badge(float cx, float cy, float r, int f, float a) {
+        brush->SetColor(rgba(0x17112A, 0.95f * a));
+        dc->FillEllipse(D2D1::Ellipse({ cx * k, cy * k }, r * k, r * k), brush.get());
+        brush->SetColor(rgba(0xFFFFFF, 0.22f * a));
+        dc->DrawEllipse(D2D1::Ellipse({ cx * k, cy * k }, r * k, r * k), brush.get(), 1.2f * k);
+        face_symbol(cx, cy, r * 0.42f, f, rgba(face_color(f), a), std::max(2.0f, r * 0.15f));
+    }
+    // glyph_badge for button hints: DS4 style when the DS4 was used last
+    void hint_badge(float cx, float cy, float r, const wchar_t *g, uint32_t color, float a, float size = 0) {
+        if (host_pad_ds4_glyphs()) {
+            if (const int f = face_of(g); f >= 0)
+                return ds4_face_badge(cx, cy, r, f, a);
+            g = ds4_name(g);
+        }
+        glyph_badge(cx, cy, r, g, color, a, size);
+    }
+
     float button_hint(float x, float y, const wchar_t *glyph, const std::wstring &label, uint32_t ring, float alpha = 1.0f) {
         const float r = 17;
+        const bool ds4 = host_pad_ds4_glyphs();
+        if (ds4) {
+            if (const int f = face_of(glyph); f >= 0) {
+                ds4_face_badge(x + r, y + r, r, f, alpha);
+                const float lw = text(label, x + 2 * r + 12, y + 3, 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xD9C9FF, alpha));
+                return 2 * r + 12 + lw + 34;
+            }
+            glyph = ds4_name(glyph);
+        }
         brush->SetColor(rgba(ring, 0.95f * alpha));
         const bool wide = wcslen(glyph) > 1;
+        const float pill = std::max(2 * r + 14, measure(glyph, 15.0f, DWRITE_FONT_WEIGHT_BOLD) + 22); // 0.4.0.2: fits "SHARE"
         if (wide)
-            dc->FillRoundedRectangle({ R(x, y, x + 2 * r + 14, y + 2 * r), r * k, r * k }, brush.get());
+            dc->FillRoundedRectangle({ R(x, y, x + pill, y + 2 * r), r * k, r * k }, brush.get());
         else
             dc->FillEllipse(D2D1::Ellipse({ (x + r) * k, (y + r) * k }, r * k, r * k), brush.get());
-        const float gw = wide ? 2 * r + 14 : 2 * r;
+        const float gw = wide ? pill : 2 * r;
         const float tw = measure(glyph, wide ? 15.0f : 19.0f, DWRITE_FONT_WEIGHT_BOLD);
         text(glyph, x + (gw - tw) / 2, y + (wide ? 7.0f : 4.5f), wide ? 15.0f : 19.0f, DWRITE_FONT_WEIGHT_BOLD, rgba(0xFFFFFF, alpha));
         const float lw = text(label, x + gw + 12, y + 3, 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xD9C9FF, alpha));
@@ -931,6 +1041,7 @@ struct LauncherUi::Impl {
                 if (n != sel) {
                     sel = n;
                     change_pulse = 1;
+                    lsnd::play(lsnd::Move); // 0.2.0.74
                 }
             }
             return;
@@ -939,8 +1050,12 @@ struct LauncherUi::Impl {
         case Page::Menu:
             if (dy < 0 && menu_sel == 0)
                 zone = Zone::Tabs;
-            else if (dy)
+            else if (dy) {
+                const int vitox_prev = menu_sel;
                 menu_sel = std::clamp(menu_sel + dy, 0, kMenuRows - 1);
+                if (menu_sel != vitox_prev)
+                    lsnd::play(lsnd::Move); // 0.2.0.74: the Settings menu rows too
+            }
             break;
         case Page::Input:
             if (dy)
@@ -967,10 +1082,20 @@ struct LauncherUi::Impl {
             break;
         case Page::Library:
             if (dy)
-                lib_row = std::clamp(lib_row + dy, 0, 1);
+                lib_row = std::clamp(lib_row + dy, 0, 2);
             else if (dx && lib_row == 0)
                 library_set(dx > 0); // right = ON, left = OFF
+            else if (dx && lib_row == 2)
+                sounds_set(dx > 0);
             break;
+#if VITOX_DS4
+        case Page::Ds4:
+            if (dy)
+                ds4_row = std::clamp(ds4_row + dy, 0, 4);
+            else if (dx)
+                ds4_change(dx);
+            break;
+#endif
         case Page::Stats:
             if (dy)
                 stats_row = std::clamp(stats_row + dy, 0, 1);
@@ -982,6 +1107,8 @@ struct LauncherUi::Impl {
         }
     }
     void switch_tab(Tab t) {
+        if (t == Tab::Settings && tab != Tab::Settings)
+            lsnd::play(lsnd::Settings); // 0.2.0.74
         tab = t;
         content_anim = 0;
         if (t == Tab::Settings)
@@ -1008,7 +1135,8 @@ struct LauncherUi::Impl {
             stats_row = 0;
         if (p == Page::Shaders)
             shader_row = 0;
-        static const char *const kNames[] = { "Menu", "Input", "Artwork", "Browser", "Graphics", "Stats", "Shaders", "Library" };
+        static const char *const kNames[] = { "Menu", "Input", "Artwork", "Browser", "Graphics", "Stats", "Shaders", "Library", VITOX_DS4 ? "DS4 Bridge" : "Ds4" };
+        static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<size_t>(Page::Ds4) + 1, "one name per Page"); // 0.3.1.0
         log_line(Log::Lifecycle, "launcher ui: settings page %s", kNames[static_cast<int>(p)]);
     }
 
@@ -1044,8 +1172,12 @@ struct LauncherUi::Impl {
             prev_buttons = b;
             return false;
         }
-        const uint32_t edge = b & ~prev_buttons;
+        uint32_t edge = b & ~prev_buttons;
         prev_buttons = b;
+        // 0.3.0.11 easter egg: Up Up Down Down Left Right Left Right B A turns the whole UI orange until the app closes.
+        // The finishing A is swallowed so it does not also start a game or press a button.
+        if (konami(edge))
+            edge &= ~kA;
         // directions: press, then auto-repeat (faster the longer it is held)
         const uint32_t dirs = b & (kDLeft | kDRight | kDUp | kDDown);
         const auto now = Clock::now();
@@ -1086,6 +1218,7 @@ struct LauncherUi::Impl {
         }
         // 0.0.30.0: Menu on a library card opens that game's menu (its own settings + uninstall)
         if ((edge & kMenu) && tab == Tab::Library && zone == Zone::Content && !on_plus()) {
+            lsnd::play(lsnd::Settings); // 0.2.0.79: opening a game's own settings
             open_game_menu();
             return false;
         }
@@ -1125,6 +1258,10 @@ struct LauncherUi::Impl {
                 restore_original(sgdb::Kind::Hero, &apps[art_sel - 1]);
             }
         }
+#if VITOX_DS4
+        if ((edge & kX) && zone == Zone::Content && tab == Tab::Settings && page == Page::Ds4 && ds4_row == 1)
+            start_edit(EditTarget::Ds4Ip, widen(ds4::settings().manual_ip));
+#endif
         if (edge & kX) {
             if (zone == Zone::Content && page == Page::Library && tab == Tab::Settings && lib_row == 1 && !library_install_folder().empty()) {
                 library_set_install_folder(std::wstring());
@@ -1148,8 +1285,10 @@ struct LauncherUi::Impl {
             if (zone == Zone::Tabs) {
                 zone = Zone::Content;
             } else if (tab == Tab::Library) {
-                if (!on_plus())
+                if (!on_plus()) {
+                    lsnd::play(lsnd::Launch); // 0.2.0.74: keeps sounding while the game starts
                     return true;
+                }
                 open_installer();
             } else if (tab == Tab::Settings) {
                 if (page == Page::Menu) {
@@ -1165,9 +1304,17 @@ struct LauncherUi::Impl {
                         open_page(Page::Artwork);
                     else if (menu_sel == kMenuLibrary)
                         open_page(Page::Library);
+#if VITOX_DS4
+                    else if (menu_sel == kMenuDs4)
+                        open_page(Page::Ds4);
+                } else if (page == Page::Ds4) {
+                    ds4_press_a();
+#endif
                 } else if (page == Page::Library) {
                     if (lib_row == 0)
                         library_set(!library_show_homebrew());
+                    else if (lib_row == 2)
+                        sounds_set(!library_ui_sounds());
                     else
                         fp_open_picker();
                 } else if (page == Page::Shaders) {
@@ -1211,6 +1358,14 @@ struct LauncherUi::Impl {
     }
 
     // ---- Library page (0.0.29.0): saved at once, the library updates at once ----
+    void sounds_set(bool on) { // 0.3.0.0
+        if (library_ui_sounds() == on)
+            return;
+        library_set_ui_sounds(on);
+        if (on)
+            lsnd::play(lsnd::Move);
+        log_line(Log::Lifecycle, "launcher ui: launcher sounds %s, saved", on ? "ON" : "OFF");
+    }
     void library_set(bool show) {
         if (library_show_homebrew() == show)
             return;
@@ -1522,19 +1677,21 @@ struct LauncherUi::Impl {
                 if (order[k] == gm_cfg.stats)
                     i = k;
             gm_cfg.stats = order[(i + d + 4) % 4];
+        } else if (gm_row == 4) {
+            gm_cfg.fps60 = game_fps60(gm_app.title_id, gm_cfg) ? 0 : 1; // 0.2.0.46: two values, any direction toggles
         } else {
             return;
         }
         game_config_set(gm_app.title_id, gm_cfg);
-        log_line(Log::Lifecycle, "launcher ui: %s settings: resolution %.1f async %d pre-warm %d overlay %d (0/-1 = global), saved", gm_app.title_id,
-            gm_cfg.resolution, gm_cfg.async, gm_cfg.prewarm, gm_cfg.stats);
+        log_line(Log::Lifecycle, "launcher ui: %s settings: resolution %.1f async %d pre-warm %d overlay %d frame rate %s (0/-1 = global), saved", gm_app.title_id,
+            gm_cfg.resolution, gm_cfg.async, gm_cfg.prewarm, gm_cfg.stats, game_fps60(gm_app.title_id, gm_cfg) ? "60" : "game");
     }
     void gm_move(int dx, int dy) {
         if (gm_confirm || gm_state != 0)
             return;
         if (dy)
             gm_row = std::clamp(gm_row + dy, 0, kGmRows - 1);
-        else if (dx && gm_row < 4)
+        else if (dx && gm_row < 5)
             gm_change(dx);
     }
     void gm_buttons(uint32_t edge) {
@@ -1552,9 +1709,9 @@ struct LauncherUi::Impl {
         if (edge & (kB | kMenu)) {
             close_game_menu();
         } else if (edge & kA) {
-            if (gm_row < 4) {
+            if (gm_row < 5) {
                 gm_change(1);
-            } else if (gm_row == 4) {
+            } else if (gm_row == 5) {
                 gm_cfg = GameConfig{};
                 game_config_set(gm_app.title_id, gm_cfg);
                 show_toast(L"Global settings restored for " + gm_title);
@@ -1661,7 +1818,7 @@ struct LauncherUi::Impl {
         edit_seen_visible = false;
         const std::u16string u(seed.begin(), seed.end());
         const bool shown = ht->show(u.data(), static_cast<uint32_t>(u.size()), 128);
-        log_line(Log::Lifecycle, "launcher ui: text entry %s (keyboard show -> %d)", t == EditTarget::Key ? "API key" : "search", shown ? 1 : 0);
+        log_line(Log::Lifecycle, "launcher ui: text entry %s (keyboard show -> %d)", t == EditTarget::Key ? "API key" : t == EditTarget::Ds4Ip ? "DS4 bridge IP" : "search", shown ? 1 : 0);
     }
     void edit_poll(float dt) {
         const VitoxHostText *ht = vitox_host_text();
@@ -1702,9 +1859,304 @@ struct LauncherUi::Impl {
         } else if (t == EditTarget::Search && !v.empty()) {
             br.term = v;
             browser_search();
+#if VITOX_DS4
+        } else if (t == EditTarget::Ds4Ip) {
+            ds4_set_manual(v);
+#endif
         }
     }
 
+#if VITOX_DS4
+    // ---------------------------------------------------------------- 0.3.1.0 Settings > DS4 Bridge
+    static bool valid_ipv4(const std::wstring &v) {
+        int parts = 0, num = -1, digits = 0;
+        for (size_t i = 0; i <= v.size(); ++i) {
+            if (i == v.size() || v[i] == L'.') {
+                if (num < 0 || num > 255 || digits == 0)
+                    return false;
+                ++parts;
+                num = -1, digits = 0;
+            } else if (v[i] >= L'0' && v[i] <= L'9' && digits < 3) {
+                num = (num < 0 ? 0 : num) * 10 + (v[i] - L'0');
+                ++digits;
+            } else {
+                return false;
+            }
+        }
+        return parts == 4;
+    }
+    void ds4_set_manual(const std::wstring &v) {
+        ds4::Settings c = ds4::settings();
+        if (v.empty()) {
+            c.manual_ip.clear();
+            if (c.mode == ds4::TargetMode::Manual)
+                c.mode = ds4::TargetMode::Auto;
+            ds4::set_settings(c);
+            show_toast(L"Manual bridge IP removed: Vitox finds the bridge by itself");
+            return;
+        }
+        if (!valid_ipv4(v)) {
+            show_toast(L"“" + v + L"” is not an IP address (for example 192.168.1.50)");
+            return;
+        }
+        c.manual_ip = narrow(v);
+        c.mode = ds4::TargetMode::Manual;
+        c.enabled = true;
+        ds4::set_settings(c);
+        show_toast(L"DS4 bridge: using " + v);
+    }
+    // the bridge choices, in ◀▶ order: Automatic, every discovered bridge, the manual IP (if one is set)
+    struct Ds4Choice {
+        ds4::TargetMode mode;
+        std::string ip;
+    };
+    std::vector<Ds4Choice> ds4_choices(const ds4::Settings &c, const ds4::TransportStatus &st) {
+        std::vector<Ds4Choice> v{ { ds4::TargetMode::Auto, {} } };
+        for (const ds4::BridgeInfo &b : st.bridges)
+            v.push_back({ ds4::TargetMode::Picked, b.ip });
+        if (c.mode == ds4::TargetMode::Picked && std::none_of(v.begin(), v.end(), [&](const Ds4Choice &x) { return x.ip == c.picked; }))
+            v.push_back({ ds4::TargetMode::Picked, c.picked }); // the saved pick, even while it is not answering
+        if (!c.manual_ip.empty())
+            v.push_back({ ds4::TargetMode::Manual, c.manual_ip });
+        return v;
+    }
+    void ds4_change(int dx) {
+        ds4::Settings c = ds4::settings();
+        if (ds4_row == 0) {
+            c.enabled = dx > 0;
+        } else if (ds4_row == 1) {
+            const auto v = ds4_choices(c, ds4::status());
+            int cur = 0;
+            for (int i = 0; i < static_cast<int>(v.size()); ++i)
+                if (v[i].mode == c.mode && (c.mode == ds4::TargetMode::Auto || v[i].ip == (c.mode == ds4::TargetMode::Manual ? c.manual_ip : c.picked)))
+                    cur = i;
+            const int n = std::clamp(cur + dx, 0, static_cast<int>(v.size()) - 1);
+            if (n == cur)
+                return;
+            c.mode = v[n].mode;
+            if (c.mode == ds4::TargetMode::Picked)
+                c.picked = v[n].ip;
+        } else if (ds4_row == 2) {
+            c.rear = static_cast<ds4::RearHold>(std::clamp(static_cast<int>(c.rear) + dx, 0, 3));
+        } else if (ds4_row == 3) {
+            c.touch_indicator = dx > 0;
+        } else {
+            c.debug_overlay = dx > 0;
+        }
+        lsnd::play(lsnd::Move);
+        ds4::set_settings(c);
+    }
+    void ds4_press_a() {
+        ds4::Settings c = ds4::settings();
+        if (ds4_row == 0) {
+            c.enabled = !c.enabled;
+            ds4::set_settings(c);
+        } else if (ds4_row == 1) {
+            if (c.mode == ds4::TargetMode::Manual || c.manual_ip.empty())
+                start_edit(EditTarget::Ds4Ip, widen(c.manual_ip));
+            else {
+                ds4::rediscover();
+                show_toast(L"Searching for bridges");
+            }
+        } else if (ds4_row == 2) {
+            c.rear = static_cast<ds4::RearHold>((static_cast<int>(c.rear) + 1) % 4);
+            ds4::set_settings(c);
+        } else if (ds4_row == 3) {
+            c.touch_indicator = !c.touch_indicator;
+            ds4::set_settings(c);
+        } else {
+            c.debug_overlay = !c.debug_overlay;
+            ds4::set_settings(c);
+        }
+    }
+    std::wstring ds4_bridge_label(const ds4::Settings &c, const ds4::TransportStatus &st) {
+        const auto name_of = [&](const std::string &ip) -> std::wstring {
+            for (const ds4::BridgeInfo &b : st.bridges)
+                if (b.ip == ip)
+                    return widen(b.name) + L" (" + widen(ip) + L")";
+            return widen(ip);
+        };
+        switch (c.mode) {
+        case ds4::TargetMode::Picked: return name_of(c.picked);
+        case ds4::TargetMode::Manual: return L"Manual: " + widen(c.manual_ip);
+        default: return st.target.empty() ? std::wstring(L"Automatic") : L"Automatic → " + name_of(st.target);
+        }
+    }
+    static std::wstring ds4_buttons_text(uint32_t b) {
+        static const wchar_t *const names[18] = { L"Cross", L"Circle", L"Square", L"Triangle", L"L1", L"R1", L"L2", L"R2", L"Share", L"Options", L"L3", L"R3",
+            L"PS", L"Touchpad", L"Up", L"Down", L"Left", L"Right" };
+        std::wstring s;
+        for (int i = 0; i < 18; ++i)
+            if (b & (1u << i)) {
+                if (!s.empty())
+                    s += L" ";
+                s += names[i];
+            }
+        return s.empty() ? L"–" : s;
+    }
+    // the live panel: link, rate, latency, battery and the controller itself (also used by the menu preview, smaller)
+    void draw_ds4_live(float x0, float y0, float x1, float y1, float a) {
+        const ds4::Settings c = ds4::settings();
+        const ds4::TransportStatus st = ds4::status();
+        fill_round(x0, y0, x1, y1, 26, rgba(0x1A0C33, 0.70f * a));
+        stroke_round(x0, y0, x1, y1, 26, rgba(0xB48CFF, 0.22f * a), 1.2f);
+        const float px = x0 + 32, w = x1 - x0 - 64;
+        text(L"LIVE", px, y0 + 24, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
+        const bool streaming = st.state == ds4::LinkState::Streaming;
+        const uint32_t dot = streaming ? 0x5BE07A : st.state == ds4::LinkState::Off ? 0x8F7DB8 : st.state == ds4::LinkState::Error ? 0xFF6B7D : 0xF2C46B;
+        brush->SetColor(rgba(dot, a));
+        dc->FillEllipse(D2D1::Ellipse({ (px + 8) * k, (y0 + 72) * k }, 7 * k, 7 * k), brush.get());
+        text(c.enabled ? ds4::state_text(st) : std::wstring(L"Off · turn it on to look for bridges"), px + 26, y0 + 56, 23, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            rgba(0xFFFFFF, a), w - 26);
+        ds4::Sample s{};
+        bool fresh = false;
+        const bool have = ds4::latest(s, fresh);
+        wchar_t buf[200];
+        float y = y0 + 104;
+        const auto line = [&](const wchar_t *label, const std::wstring &v) {
+            text(label, px, y, 19, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xB9A6E0, a), 200);
+            text(v, px + 170, y, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xF2EBFF, a), w - 170);
+            y += 32;
+        };
+        swprintf_s(buf, L"%s%s%s", st.target_name.empty() ? L"" : widen(st.target_name).c_str(), st.target_name.empty() ? L"" : L"  ·  ",
+            st.target.empty() ? L"–" : widen(st.target).c_str());
+        line(L"Bridge", buf);
+        line(L"Source", have ? widen(ds4proto_source(s.source)) : std::wstring(L"–"));
+        if (st.latency_ms >= 0)
+            swprintf_s(buf, L"%.0f packets/s  ·  latency %.1f ms  ·  ping %.1f ms", st.rate_hz, st.latency_ms, st.rtt_ms);
+        else
+            swprintf_s(buf, L"%.0f packets/s  ·  latency –", st.rate_hz);
+        line(L"Link", buf);
+        swprintf_s(buf, L"%llu received  ·  %llu lost  ·  %llu invalid", static_cast<unsigned long long>(st.packets), static_cast<unsigned long long>(st.lost),
+            static_cast<unsigned long long>(st.dropped));
+        line(L"Packets", buf);
+        if (have && s.battery != 255)
+            swprintf_s(buf, L"%u%%%s", s.battery, s.power == 2 ? L"  ·  charging" : s.power == 3 ? L"  ·  full, on cable" : L"");
+        else
+            wcscpy_s(buf, L"–");
+        line(L"Battery", buf);
+        line(L"Buttons", have && fresh ? ds4_buttons_text(s.buttons) : std::wstring(L"–"));
+        if (have && fresh)
+            swprintf_s(buf, L"gyro %+6.1f %+6.1f %+6.1f °/s", s.gyro[0], s.gyro[1], s.gyro[2]);
+        else
+            wcscpy_s(buf, L"–");
+        line(L"Motion", buf);
+        if (have && fresh)
+            swprintf_s(buf, L"accel %+5.2f %+5.2f %+5.2f g", s.accel[0], s.accel[1], s.accel[2]);
+        else
+            buf[0] = 0;
+        line(L"", buf);
+        // sticks, triggers and the touchpad, drawn
+        const float gy = y + 14;
+        const auto stick = [&](float cx, float cy, float sx, float sy) {
+            brush->SetColor(rgba(0xC9A2FF, 0.55f * a));
+            dc->DrawEllipse(D2D1::Ellipse({ cx * k, cy * k }, 44 * k, 44 * k), brush.get(), 2 * k);
+            brush->SetColor(rgba(0xFFFFFF, a));
+            dc->FillEllipse(D2D1::Ellipse({ (cx + sx * 40) * k, (cy + sy * 40) * k }, 8 * k, 8 * k), brush.get());
+        };
+        const bool live = have && fresh;
+        stick(px + 50, gy + 50, live ? s.lx : 0, live ? s.ly : 0);
+        stick(px + 160, gy + 50, live ? s.rx : 0, live ? s.ry : 0);
+        for (int i = 0; i < 2; ++i) {
+            const float bx = px + 230 + i * 30, v = live ? (i ? s.r2 : s.l2) : 0;
+            fill_round(bx, gy + 6, bx + 16, gy + 94, 8, rgba(0x2A1A4A, a));
+            if (v > 0.01f)
+                fill_round(bx, gy + 94 - 88 * v, bx + 16, gy + 94, 8, rgba(0xC9A2FF, a));
+        }
+        const float tx0 = px + 310, ty0 = gy + 4, tw = std::max(120.0f, x1 - 32 - tx0), th = tw * 943.0f / 1920.0f;
+        const bool rear = live && (s.buttons & ds4_rear_bit(c.rear));
+        fill_round(tx0, ty0, tx0 + tw, ty0 + th, 12, rgba(rear ? 0x3A1B70 : 0x2A1A4A, a));
+        stroke_round(tx0, ty0, tx0 + tw, ty0 + th, 12, rgba(0xC9A2FF, 0.5f * a), 1.5f);
+        text(rear ? L"REAR" : L"FRONT", tx0 + 12, ty0 + 8, 13, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 200, 2);
+        if (live)
+            for (const auto &t : s.touch)
+                if (t.active) {
+                    brush->SetColor(rgba(0xFFFFFF, a));
+                    dc->FillEllipse(D2D1::Ellipse({ (tx0 + t.x / 1919.0f * tw) * k, (ty0 + t.y / 942.0f * th) * k }, 9 * k, 9 * k), brush.get());
+                }
+    }
+    static const char *ds4proto_source(uint8_t s) {
+        switch (s) {
+        case 1: return "Raspberry Pi 3B";
+        case 2: return "Raspberry Pi Pico W";
+        case 4: return "PC test bridge (ds4bridge.py)";
+        default: return "other";
+        }
+    }
+    static uint32_t ds4_rear_bit(ds4::RearHold r) {
+        switch (r) {
+        case ds4::RearHold::Touchpad: return 1u << 13;
+        case ds4::RearHold::Share: return 1u << 8;
+        case ds4::RearHold::PS: return 1u << 12;
+        default: return 0;
+        }
+    }
+    void draw_ds4_page(float a) {
+        section_title(L"SETTINGS  ›  DS4 BRIDGE", L"DualShock 4 Bridge", a);
+        text(L"A wireless DualShock 4 through a Raspberry Pi or Pico W bridge on your network. Your Xbox controller keeps working.", kLeft, 266, 20,
+            DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1600);
+        const ds4::Settings c = ds4::settings();
+        const ds4::TransportStatus st = ds4::status();
+        // keep the bridge list fresh while this page is open (0.3.1.2: every 3 s while searching, every 15 s once a
+        // bridge is streaming - the list rarely changes then)
+        ds4_discover_t += dt_;
+        if (c.enabled && ds4_discover_t > (st.state == ds4::LinkState::Streaming ? 15.0f : 3.0f)) {
+            ds4_discover_t = 0;
+            ds4::rediscover();
+        }
+        const float x0 = kLeft, x1 = 1060, h = 112, gap = 16;
+        const auto toggle_row = [&](int row, float y, const wchar_t *label, const std::wstring &desc, bool on) {
+            row_frame(x0, y, x1, y + h, zone == Zone::Content && ds4_row == row, a, 26);
+            text(label, x0 + 36, y + 20, 27, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 640);
+            text(desc, x0 + 36, y + 64, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 640);
+            const float sw = 96, sh = 48, sx = x1 - 36 - sw - 70, sy = y + h / 2 - sh / 2;
+            draw_switch(sx, sy, on, a, sw, sh);
+            text(on ? L"ON" : L"OFF", sx + sw + 18, sy + 8, 24, DWRITE_FONT_WEIGHT_BOLD, rgba(on ? 0xFFFFFF : 0x8F7DB8, a));
+        };
+        const auto value_row = [&](int row, float y, const wchar_t *label, const std::wstring &desc, const std::wstring &value) {
+            row_frame(x0, y, x1, y + h, zone == Zone::Content && ds4_row == row, a, 26);
+            text(label, x0 + 36, y + 20, 27, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 300);
+            text(desc, x0 + 36, y + 64, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 860);
+            const float vw = std::min(560.0f, measure(value, 22, DWRITE_FONT_WEIGHT_BOLD) + 40), vx = x1 - 36 - vw, vy = y + 16;
+            fill_round(vx, vy, vx + vw, vy + 44, 22, rgba(0x8A4DFF, 0.30f * a));
+            text(value, vx + 20, vy + 9, 22, DWRITE_FONT_WEIGHT_BOLD, rgba(0xFFFFFF, a), vw - 40);
+        };
+        float y = 318;
+        toggle_row(0, y, L"Use a DS4 Bridge", L"Listens for a bridge on the network (UDP 47410 / 47411)", c.enabled);
+        y += h + gap;
+        wchar_t found[96];
+        swprintf_s(found, host_pad_ds4_glyphs() ? L"%u bridge%s found  ·  ◀▶ choose  ·  □ type an IP address" : L"%u bridge%s found  ·  ◀▶ choose  ·  X type an IP address", static_cast<unsigned>(st.bridges.size()),
+            st.bridges.size() == 1 ? L"" : L"s");
+        value_row(1, y, L"Bridge", c.enabled ? std::wstring(found) : std::wstring(L"Turn the bridge on first"), ds4_bridge_label(c, st));
+        y += h + gap;
+        value_row(2, y, L"Rear Touch", L"The touchpad is the front screen; hold this to touch the rear panel instead", ds4::rear_hold_name(c.rear));
+        y += h + gap;
+        toggle_row(3, y, L"Touch Indicator", L"Shows where your finger is on the touchpad while you touch it", c.touch_indicator);
+        y += h + gap;
+        toggle_row(4, y, L"Debug Overlay", L"Live DS4 data, source, packet rate and latency over the running game", c.debug_overlay);
+        draw_ds4_live(1100, 318, 1770, 900, a);
+    }
+    std::wstring ds4_menu_value() {
+        if (!ds4::settings().enabled)
+            return L"OFF";
+        switch (ds4::status().state) {
+        case ds4::LinkState::Streaming: return L"Connected";
+        case ds4::LinkState::NoController: return L"No controller";
+        case ds4::LinkState::Error: return L"Error";
+        default: return L"Searching";
+        }
+    }
+    void draw_ds4_preview(float x0, float y0, float a) {
+        const ds4::Settings c = ds4::settings();
+        const ds4::TransportStatus st = ds4::status();
+        fill_round(x0, y0, x0 + 480, y0 + 150, 24, rgba(0x1A0C33, 0.70f * a));
+        stroke_round(x0, y0, x0 + 480, y0 + 150, 24, rgba(0xB48CFF, 0.22f * a), 1.2f);
+        text(L"DualShock 4 Bridge", x0 + 28, y0 + 22, 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 300);
+        draw_switch(x0 + 480 - 28 - 88, y0 + 22, c.enabled, a, 88, 44);
+        text(c.enabled ? ds4::state_text(st) : std::wstring(L"Off"), x0 + 28, y0 + 80, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 424, 0, true);
+    }
+
+#endif // VITOX_DS4
     // ---- SteamGridDB ----
     sgdb::Client &client() {
         if (!sgdb_client)
@@ -1963,6 +2415,7 @@ struct LauncherUi::Impl {
         memcpy(c.card, glow_rect, sizeof(c.card));
         c.radius = 34 * k;
         c.fade = ease_out(intro) * (1.0f - ease_in_out(launch_t));
+        c.orange = theme::shader_flag();
         ctx->UpdateSubresource(cb.get(), 0, nullptr, &c, 0, 0);
         ID3D11RenderTargetView *rt = rtv.get();
         ctx->OMSetRenderTargets(1, &rt, nullptr);
@@ -2191,7 +2644,10 @@ struct LauncherUi::Impl {
         stroke_round(bx, by, bx + bw, by + bh, 35, rgba(0xE6D5FF, 0.55f * da), 1.5f);
         brush->SetColor(rgba(0xFFFFFF, da));
         dc->FillEllipse(D2D1::Ellipse({ (bx + 44) * k, (by + bh / 2) * k }, 19 * k, 19 * k), brush.get());
-        text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
+        if (host_pad_ds4_glyphs()) // 0.4.0.2: Cross on the DS4
+            face_symbol(bx + 44, by + bh / 2, 8.0f, 0, rgba(0x6B2FE6, da), 3.2f);
+        else
+            text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
         text(L"Start", bx + 80, by + 15, 31, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, da));
         text(widen(s.info.app_root) + L"  /  " + widen(s.info.folder), bx + bw + 30, by + 22, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, da), 900);
     }
@@ -2216,7 +2672,10 @@ struct LauncherUi::Impl {
         stroke_round(bx, by, bx + bw, by + bh, 35, rgba(0xE6D5FF, 0.55f * da), 1.5f);
         brush->SetColor(rgba(0xFFFFFF, da));
         dc->FillEllipse(D2D1::Ellipse({ (bx + 44) * k, (by + bh / 2) * k }, 19 * k, 19 * k), brush.get());
-        text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
+        if (host_pad_ds4_glyphs()) // 0.4.0.2: Cross on the DS4
+            face_symbol(bx + 44, by + bh / 2, 8.0f, 0, rgba(0x6B2FE6, da), 3.2f);
+        else
+            text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
         text(L"Install", bx + 80, by + 15, 31, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, da));
         text(L"Choose a .zip or .vpk archive on a USB drive connected to this console", bx + bw + 30, by + 22, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, da), 1300);
     }
@@ -2335,6 +2794,14 @@ struct LauncherUi::Impl {
             for (lib_force = 0; lib_force < 2; ++lib_force)
                 draw_library_page(1.0f);
             lib_force = -1;
+#if VITOX_DS4
+            {
+                const int save_row = ds4_row;
+                for (ds4_row = 0; ds4_row < 5; ++ds4_row)
+                    draw_ds4_page(1.0f);
+                ds4_row = save_row;
+            }
+#endif
             break;
         case 4: {
             // 0.0.29.0: the installer modal in each phase (static labels, chips, status texts) + its footers
@@ -2560,6 +3027,9 @@ struct LauncherUi::Impl {
         const bool sa = graphics_async_pipelines(), sp = graphics_pipeline_prewarm();
         const Row rows[kMenuRows] = {
             { L"Input", L"Button mapping, stick dead zones and a live controller test", idef ? L"Default" : L"Custom", L"✥" },
+#if VITOX_DS4
+            { L"DS4 Bridge", L"A wireless DualShock 4 through a network bridge", ds4_menu_value(), L"◎" },
+#endif
             { L"Graphics", L"Image quality: internal resolution upscaling", gv, L"▩" },
             { L"Shader Compilation", L"Background compiling and pre-warm at launch",
                 sa && sp ? L"Async · Pre-warm" : sa ? L"Async" : sp ? L"Pre-warm" : L"OFF", L"◈" },
@@ -2569,24 +3039,24 @@ struct LauncherUi::Impl {
             { L"Artwork", L"Custom card and background art from SteamGridDB", sgdb_key.empty() ? L"No API key" : L"SteamGridDB", L"▣" },
             { L"About", L"The installed Vitox package (Package.Current)", version, L"i" },
         };
-        const float x0 = kLeft, x1 = kLeft + 1000, h = 80; // 0.0.29.0: seven rows (92 for six, 104 for five)
+        const float x0 = kLeft, x1 = kLeft + 1000, h = VITOX_DS4 ? 70 : 80; // 0.3.1.0: eight rows (80 for seven, 92 for six, 104 for five)
         float y = 284;
         for (int i = 0; i < kMenuRows; ++i) {
             const bool focus = zone == Zone::Content && i == menu_sel;
-            row_frame(x0, y, x1, y + h, focus, a, 24);
+            row_frame(x0, y, x1, y + h, focus, a, 22);
             brush->SetColor(rgba(0x8A4DFF, 0.35f * a));
-            dc->FillEllipse(D2D1::Ellipse({ (x0 + 58) * k, (y + h / 2) * k }, 26 * k, 26 * k), brush.get());
-            const float iw = measure(rows[i].icon, 28, DWRITE_FONT_WEIGHT_BOLD);
-            text(rows[i].icon, x0 + 58 - iw / 2, y + h / 2 - 20, 28, DWRITE_FONT_WEIGHT_BOLD, rgba(0xEADFFF, a));
-            text(rows[i].label, x0 + 108, y + 8, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 600);
-            text(rows[i].desc, x0 + 108, y + 46, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 600);
+            dc->FillEllipse(D2D1::Ellipse({ (x0 + 56) * k, (y + h / 2) * k }, 24 * k, 24 * k), brush.get());
+            const float iw = measure(rows[i].icon, 26, DWRITE_FONT_WEIGHT_BOLD);
+            text(rows[i].icon, x0 + 56 - iw / 2, y + h / 2 - 19, 26, DWRITE_FONT_WEIGHT_BOLD, rgba(0xEADFFF, a));
+            text(rows[i].label, x0 + 104, y + 5, 26, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 600);
+            text(rows[i].desc, x0 + 104, y + 40, 17, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 600);
             float px = x1 - 36;
             if (i != kMenuAbout) {
                 text(L"›", x1 - 52, y + h / 2 - 30, 40, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xC9A2FF, a));
                 px -= 30;
             }
             pill(rows[i].value, px, y + h / 2, a, 0x8A4DFF, 0.32f, 0xF2EBFF, i == kMenuAbout ? L"Consolas" : L"Segoe UI", 22);
-            y += h + 10;
+            y += h + 8;
         }
         // a preview of the focused page on the right
         if (menu_sel == kMenuInput) {
@@ -2599,6 +3069,10 @@ struct LauncherUi::Impl {
             draw_stats_preview(1330, 380, StatsMode::Full, a, true);
         } else if (menu_sel == kMenuLibrary) {
             draw_library_preview(1290, 400, a);
+#if VITOX_DS4
+        } else if (menu_sel == kMenuDs4) {
+            draw_ds4_preview(1290, 400, a);
+#endif
         } else if (menu_sel == kMenuArtwork) {
             const int n = std::min<int>(3, static_cast<int>(apps.size()));
             for (int i = n - 1; i >= 0; --i) {
@@ -3054,8 +3528,21 @@ struct LauncherUi::Impl {
             fill_round(vx, vy, vx + vw, vy + 48, 24, rgba(folder.empty() ? 0x3A1B70 : 0x8A4DFF, (folder.empty() ? 0.45f : 0.30f) * a));
             text(v, vx + 20, vy + 9, 24, DWRITE_FONT_WEIGHT_BOLD, rgba(folder.empty() ? 0xC9B8EE : 0xFFFFFF, a), vw - 40, 0, false, vf);
         }
-        text(L"INSTALLING GAMES AND DLC", kLeft, 604, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
-        draw_plus_tile(kLeft, 644, 150, a, false);
+        {
+            // 0.3.0.0: launcher UI sounds
+            const bool son = library_ui_sounds();
+            const float x0 = kLeft, x1 = 1770, y0 = 574, y1 = 686;
+            row_frame(x0, y0, x1, y1, zone == Zone::Content && lib_row == 2, a, 26);
+            text(L"Launcher Sounds", x0 + 40, y0 + 22, 29, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1100);
+            text(son ? L"Sounds play when you move between tiles, open Settings or a game's menu, and start a game"
+                     : L"The launcher is silent (games keep their own sound)",
+                x0 + 40, y0 + 66, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1220);
+            const float sw = 104, sh = 52, sx = x1 - 60 - sw - 90, sy = (y0 + y1) / 2 - sh / 2;
+            draw_switch(sx, sy, son, a, sw, sh);
+            text(son ? L"ON" : L"OFF", sx + sw + 22, sy + 9, 26, DWRITE_FONT_WEIGHT_BOLD, rgba(son ? 0xFFFFFF : 0x8F7DB8, a));
+        }
+        text(L"INSTALLING GAMES AND DLC", kLeft, 724, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
+        draw_plus_tile(kLeft, 764, 150, a, false);
         const wchar_t *lines[4] = {
             L"Select the + tile at the end of the library, then choose a .zip or .vpk archive on a USB drive.",
             L"Games and homebrew appear in the library; updates merge into their game; DLC goes to the game's add-on content.",
@@ -3063,7 +3550,7 @@ struct LauncherUi::Impl {
             L"Decrypted dumps install as they are; NoNpDrm dumps are decrypted with their license (work.bin) while installing.",
         };
         for (int i = 0; i < 4; ++i) {
-            const float ly = 652.0f + i * 50.0f;
+            const float ly = 764.0f + i * 40.0f;
             glyph_badge(kLeft + 196, ly + 14, 14, i == 3 ? L"!" : L"i", 0x6A35E8, a, 16);
             text(lines[i], kLeft + 226, ly, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(i == 3 ? 0xEADFFF : 0xB9A6E0, a), 1400);
         }
@@ -3337,7 +3824,8 @@ struct LauncherUi::Impl {
             const wchar_t *global = !stats_enabled() ? L"Global  (OFF)" : stats_mode() == StatsMode::Full ? L"Global  (Full)" : L"Global  (FPS Only)";
             return gm_cfg.stats < 0 ? global : gm_cfg.stats == 0 ? L"OFF" : gm_cfg.stats == 1 ? L"FPS Only" : L"Full Performance";
         }
-        case 4: return gm_cfg.is_global() ? L"Using global settings" : L"Custom";
+        case 4: return game_fps60(gm_app.title_id, gm_cfg) ? (game_fps60_default(gm_app.title_id) ? L"60 FPS  (recommended)" : L"60 FPS  (experimental)") : L"Game default";
+        case 5: return gm_cfg.is_global() ? L"Using global settings" : L"Custom";
         default: return gm_size_text();
         }
     }
@@ -3403,22 +3891,23 @@ struct LauncherUi::Impl {
         }
         text(L"THIS GAME'S SETTINGS", lx0 + 4, ly - 30, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, ma), 600, 4);
         static const wchar_t *const kLabels[kGmRows] = { L"Internal Resolution", L"Asynchronous Shader Compilation", L"Pipeline Pre-warm at Launch",
-            L"Performance Overlay", L"Reset to Global Settings", L"Uninstall" };
+            L"Performance Overlay", L"Frame Rate", L"Reset to Global Settings", L"Uninstall" };
         for (int i = 0; i < kGmRows; ++i) {
-            const float ry = ly + i * 82.0f + (i >= 4 ? 18.0f : 0.0f), rh = 70;
+            const float ry = ly + i * 76.0f + (i >= 5 ? 16.0f : 0.0f), rh = 66;
             const bool focus = i == gm_row;
             row_frame(lx0, ry, lx1, ry + rh, focus, ma, 22);
-            text(kLabels[i], lx0 + 30, ry + 19, 25, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(i == 5 ? 0xFFB0BC : 0xFFFFFF, ma), 560);
+            text(kLabels[i], lx0 + 30, ry + 19, 25, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(i == 6 ? 0xFFB0BC : 0xFFFFFF, ma), 560);
             const std::wstring v = gm_value(i);
-            const bool custom = (i == 0 && gm_cfg.resolution > 0) || (i == 1 && gm_cfg.async >= 0) || (i == 2 && gm_cfg.prewarm >= 0) || (i == 3 && gm_cfg.stats >= 0);
+            const bool custom = (i == 0 && gm_cfg.resolution > 0) || (i == 1 && gm_cfg.async >= 0) || (i == 2 && gm_cfg.prewarm >= 0) || (i == 3 && gm_cfg.stats >= 0)
+                || (i == 4 && gm_cfg.fps60 >= 0);
             float px = lx1 - 24;
-            if (focus && i < 4) {
+            if (focus && i < 5) {
                 text(L"›", lx1 - 40, ry + 12, 34, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xC9A2FF, ma));
                 px -= 26;
             }
-            const float left = pill(v, px, ry + rh / 2, ma, i == 5 ? 0x7A1E3A : custom ? 0x8A4DFF : 0x3A1B70, custom ? 0.55f : 0.5f, custom ? 0xFFFFFF : 0xC9B8EE,
+            const float left = pill(v, px, ry + rh / 2, ma, i == 6 ? 0x7A1E3A : custom ? 0x8A4DFF : 0x3A1B70, custom ? 0.55f : 0.5f, custom ? 0xFFFFFF : 0xC9B8EE,
                 L"Segoe UI", 20);
-            if (focus && i < 4)
+            if (focus && i < 5)
                 text(L"‹", left - 26, ry + 12, 34, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xC9A2FF, ma));
         }
         text(L"Changes are saved at once and apply the next time this game starts. “Global” follows Settings.", lx0 + 4, y1 - 52, 18,
@@ -3654,7 +4143,7 @@ struct LauncherUi::Impl {
                 const std::wstring t = d ? L"Restore defaults (already default)" : L"Restore defaults";
                 text(t, lx0 + 26, cyr - 16, 23, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(d ? 0x8F7DB8 : 0xFFFFFF, a), 600);
                 if (focus && !d)
-                    glyph_badge(lx1 - 40, cyr, 17, L"A", 0x3E9A4F, a);
+                    hint_badge(lx1 - 40, cyr, 17, L"A", 0x3E9A4F, a);
             }
         }
         dc->PopAxisAlignedClip();
@@ -3810,14 +4299,14 @@ struct LauncherUi::Impl {
         {
             const float tw0 = measure(L"Card art", 21, DWRITE_FONT_WEIGHT_SEMI_BOLD), tw1 = measure(L"Background", 21, DWRITE_FONT_WEIGHT_SEMI_BOLD);
             const float bx = kLeft + 58, by = 384, w0 = tw0 + 48, w1 = tw1 + 48;
-            glyph_badge(kLeft + 22, by + 23, 19, L"LB", 0x4B2E8F, a, 14);
+            hint_badge(kLeft + 22, by + 23, 19, L"LB", 0x4B2E8F, a, 14);
             fill_round(bx, by, bx + w0 + w1 + 12, by + 46, 23, rgba(0x1B0E33, 0.7f * a));
             const bool card = br.kind == sgdb::Kind::Card;
             const float hx = card ? bx + 6 : bx + 6 + w0;
             fill_gradient_round(hx, by + 5, hx + (card ? w0 : w1), by + 41, 18, rgba(0x9D5CFF, a), rgba(0x6A35E8, a), false);
             text(L"Card art", bx + 6 + 24, by + 10, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(card ? 0xFFFFFF : 0xBBA8E6, a));
             text(L"Background", bx + 6 + w0 + 24, by + 10, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(!card ? 0xFFFFFF : 0xBBA8E6, a));
-            glyph_badge(bx + w0 + w1 + 12 + 34, by + 23, 19, L"RB", 0x4B2E8F, a, 14);
+            hint_badge(bx + w0 + w1 + 12 + 34, by + 23, 19, L"RB", 0x4B2E8F, a, 14);
             // details of the selected image
             if (!br.zone_games && br.sel >= 0 && br.sel < static_cast<int>(br.images.size())) {
                 const sgdb::Image &im = br.images[br.sel];
@@ -3909,8 +4398,9 @@ struct LauncherUi::Impl {
         const float x0 = 420, x1 = 1500, y0 = 110, y1 = 360;
         fill_gradient_round(x0, y0, x1, y1, 34, rgba(0x2A1458, 0.98f * a), rgba(0x170A30, 0.98f * a));
         stroke_round(x0, y0, x1, y1, 34, rgba(0xC9A2FF, 0.5f * a), 1.5f);
-        const bool key = editing == EditTarget::Key;
-        text(key ? L"SteamGridDB API key" : L"Search SteamGridDB", x0 + 44, y0 + 30, 30, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a));
+        const bool key = editing == EditTarget::Key || editing == EditTarget::Ds4Ip;
+        const bool ip = editing == EditTarget::Ds4Ip;
+        text(ip ? L"DS4 bridge IP address" : key ? L"SteamGridDB API key" : L"Search SteamGridDB", x0 + 44, y0 + 30, 30, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a));
         const float fx0 = x0 + 44, fx1 = x1 - 44, fy0 = y0 + 92, fy1 = y0 + 156;
         fill_round(fx0, fy0, fx1, fy1, 18, rgba(0x0E061E, a));
         stroke_round(fx0, fy0, fx1, fy1, 18, rgba(0xB07CFF, 0.8f * a), 2.0f);
@@ -3920,7 +4410,8 @@ struct LauncherUi::Impl {
             brush->SetColor(rgba(0xE7D6FF, a));
             dc->FillRectangle(R(fx0 + 24 + tw, fy0 + 14, fx0 + 27 + tw, fy1 - 14), brush.get());
         }
-        text(key ? L"Type with the on-screen keyboard. Press Enter (or ≡ Menu) to save; leave it empty to remove the key."
+        text(ip ? L"The bridge's IP address, for example 192.168.1.50 (its README shows how to find it). Leave it empty to search automatically."
+            : key ? L"Type with the on-screen keyboard. Press Enter (or ≡ Menu) to save; leave it empty to remove the key."
                  : L"Type a game name with the on-screen keyboard. Press Enter (or ≡ Menu) to search.",
             x0 + 44, y0 + 180, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), x1 - x0 - 88);
     }
@@ -3935,6 +4426,9 @@ struct LauncherUi::Impl {
         case Page::Stats: draw_stats_page(a); break;
         case Page::Shaders: draw_shaders_page(a); break;
         case Page::Library: draw_library_page(a); break;
+#if VITOX_DS4
+        case Page::Ds4: draw_ds4_page(a); break;
+#endif
         }
     }
 
@@ -4003,9 +4497,9 @@ struct LauncherUi::Impl {
                 x += button_hint(x, y, L"B", L"Cancel", 0xB23A48, a);
             } else {
                 x += button_hint(x, y, L"▲▼", L"Select", 0x4B2E8F, a);
-                if (gm_row < 4)
+                if (gm_row < 5)
                     x += button_hint(x, y, L"◀▶", L"Change", 0x4B2E8F, a);
-                x += button_hint(x, y, L"A", gm_row < 4 ? L"Next value" : gm_row == 4 ? L"Reset" : L"Uninstall…", 0x3E9A4F, a);
+                x += button_hint(x, y, L"A", gm_row < 5 ? L"Next value" : gm_row == 5 ? L"Reset" : L"Uninstall…", 0x3E9A4F, a);
                 x += button_hint(x, y, L"B", L"Close", 0xB23A48, a);
                 right = L"Settings for this game only";
             }
@@ -4037,7 +4531,7 @@ struct LauncherUi::Impl {
             right = L"Applies the next time a game starts";
         } else if (page == Page::Library) {
             x += button_hint(x, y, L"\u25B2\u25BC", L"Select", 0x4B2E8F, a);
-            if (lib_row == 0) {
+            if (lib_row == 0 || lib_row == 2) {
                 x += button_hint(x, y, L"\u25C0\u25B6", L"Change", 0x4B2E8F, a);
                 x += button_hint(x, y, L"A", L"Toggle", 0x3E9A4F, a);
             } else {
@@ -4046,7 +4540,19 @@ struct LauncherUi::Impl {
                     x += button_hint(x, y, L"X", L"Whole drive", 0x2F6FD0, a);
             }
             x += button_hint(x, y, L"B", L"Back", 0xB23A48, a);
-            right = lib_row == 0 ? L"The library updates at once" : L"Used the next time you open the + tile";
+            right = lib_row == 2 ? L"Saved at once" : lib_row == 0 ? L"The library updates at once" : L"Used the next time you open the + tile";
+#if VITOX_DS4
+        } else if (page == Page::Ds4) {
+            x += button_hint(x, y, L"\u25B2\u25BC", L"Select", 0x4B2E8F, a);
+            x += button_hint(x, y, L"\u25C0\u25B6", L"Change", 0x4B2E8F, a);
+            const ds4::Settings dc4 = ds4::settings();
+            x += button_hint(x, y, L"A",
+                ds4_row == 1 ? (dc4.mode == ds4::TargetMode::Manual || dc4.manual_ip.empty() ? L"Type IP" : L"Search again") : ds4_row == 2 ? L"Next" : L"Toggle", 0x3E9A4F, a);
+            if (ds4_row == 1)
+                x += button_hint(x, y, L"X", L"Type IP", 0x2F6FD0, a);
+            x += button_hint(x, y, L"B", L"Back", 0xB23A48, a);
+            right = L"Saved at once";
+#endif
         } else if (page == Page::Graphics) {
             x += button_hint(x, y, L"\u25C0\u25B6", L"Adjust", 0x4B2E8F, a);
             x += button_hint(x, y, L"A", L"Confirm", 0x3E9A4F, a);

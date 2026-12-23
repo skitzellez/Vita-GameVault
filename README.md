@@ -35,6 +35,11 @@ Series X|S, which runs the **[Vita3K](https://github.com/Vita3K/Vita3K)** emulat
 Vita3K running on the Xbox is theirs; this build adds Game Vault's launch link, the automatic firmware download,
 installs from a game folder, and the trigger mapping. Vitox's own README is in [README-VITOX.md](README-VITOX.md).
 
+This version is made from **Vitox 0.5**. It also carries game fixes from
+**[Vita3K-Plus](https://github.com/nckstwrt/Vita3K-Plus) by nckstwrt**, brought in by Vitox. Also inside:
+[Dynarmic](https://github.com/lioncash/dynarmic) (0BSD), [Mesa](https://www.mesa3d.org/)'s Dozen driver (MIT) with Vitox's
+changes, and optional artwork from [SteamGridDB](https://www.steamgriddb.com/) with your own key.
+
 Please don't take problems with this build to the Vitox or Vita3K teams: use the
 [Game Vault Discord](https://discord.gg/RmhhWgguvw) or this repository's Issues.
 
