@@ -1882,6 +1882,12 @@ vitox_substitute(vita3k/renderer/src/vulkan/screen_renderer.cpp m6c_screen_rende
 # pipeline_cache.cpp: the only SDL use in the Vulkan backend is SDL_GetNumLogicalCPUCores() (worker count
 # for async pipeline compilation) -> std::thread::hardware_concurrency(), the same value on Windows.
 vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cpp
+# Game Vault: points and lines have no polygon mode, but a game's points come with POINT set here. Dozen then puts its
+# "triangles as points" geometry shader in front of them, which reads a constant buffer nobody declared when the depth
+# bias is dynamic (always here): a null read in its look-up, and Vita closed (Read violation at address 0x4). Fill for
+# those, and for triangles as points too (whole triangles instead of a closed game).
+[=[        .polygonMode = translate_polygon_mode(record.front_polygon_mode),]=]
+[=[        .polygonMode = (type == SCE_GXM_PRIMITIVE_POINTS || type == SCE_GXM_PRIMITIVE_LINES || translate_polygon_mode(record.front_polygon_mode) == vk::PolygonMode::ePoint) ? vk::PolygonMode::eFill : translate_polygon_mode(record.front_polygon_mode),]=]
 [=[#include <renderer/vulkan/pipeline_cache.h>
 ]=]
 [=[#include <renderer/vulkan/pipeline_cache.h>
